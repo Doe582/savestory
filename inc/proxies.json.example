@@ -1,0 +1,9 @@
+[
+  {
+    "host": "gw.example.com",
+    "port": "8000",
+    "username": "CHANGE_ME",
+    "password": "CHANGE_ME",
+    "scheme": "http"
+  }
+]

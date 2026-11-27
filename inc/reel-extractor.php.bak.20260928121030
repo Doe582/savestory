@@ -1,0 +1,3512 @@
+<?php
+/**
+ * Instagram Reel extract + download API.
+ *
+ * Ports the zip project's extractor.py / server.js flow into WordPress:
+ * URL normalize → RapidAPI (optional) → yt-dlp → public HTML scrape fallback.
+ *
+ * @package savestory
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Register REST extract endpoint.
+ */
+function savestory_reel_rest_routes() {
+	register_rest_route(
+		'savestory/v1',
+		'/extract',
+		array(
+			'methods'             => 'POST',
+			'callback'            => 'savestory_rest_extract_reel',
+			'permission_callback' => '__return_true',
+		)
+	);
+}
+add_action( 'rest_api_init', 'savestory_reel_rest_routes' );
+
+add_action( 'wp_ajax_savestory_extract', 'savestory_ajax_extract_reel' );
+add_action( 'wp_ajax_nopriv_savestory_extract', 'savestory_ajax_extract_reel' );
+add_action( 'wp_ajax_savestory_download', 'savestory_ajax_download_reel' );
+add_action( 'wp_ajax_nopriv_savestory_download', 'savestory_ajax_download_reel' );
+add_action( 'wp_ajax_savestory_proxy', 'savestory_ajax_proxy_media' );
+add_action( 'wp_ajax_nopriv_savestory_proxy', 'savestory_ajax_proxy_media' );
+
+/**
+ * Resolve user home directory safely.
+ *
+ * @return string
+ */
+function savestory_get_home_dir() {
+	if ( ! empty( $_SERVER['HOME'] ) ) {
+		return untrailingslashit( (string) $_SERVER['HOME'] );
+	}
+	$env = getenv( 'HOME' );
+	if ( false !== $env && '' !== trim( (string) $env ) ) {
+		return untrailingslashit( trim( (string) $env ) );
+	}
+	if ( function_exists( 'posix_geteuid' ) && function_exists( 'posix_getpwuid' ) ) {
+		$info = @posix_getpwuid( posix_geteuid() );
+		if ( ! empty( $info['dir'] ) ) {
+			return untrailingslashit( (string) $info['dir'] );
+		}
+	}
+	return '';
+}
+
+/**
+ * Check if a path is located inside the public webroot (ABSPATH).
+ *
+ * @param string $path
+ * @return bool
+ */
+function savestory_is_inside_webroot( $path ) {
+	if ( ! defined( 'ABSPATH' ) || empty( $path ) ) {
+		return false;
+	}
+	$webroot = realpath( ABSPATH );
+	if ( ! $webroot ) {
+		$webroot = rtrim( ABSPATH, '/\\' );
+	}
+	$real = realpath( $path );
+	if ( ! $real ) {
+		$real = realpath( dirname( $path ) );
+	}
+	if ( ! $real ) {
+		return false;
+	}
+	$webroot = rtrim( str_replace( '\\', '/', $webroot ), '/' ) . '/';
+	$real    = rtrim( str_replace( '\\', '/', $real ), '/' ) . '/';
+	return ( 0 === strpos( $real, $webroot ) );
+}
+
+/**
+ * Mask secret string for safe display/logging (first 4 chars + ****).
+ *
+ * @param string $val
+ * @return string
+ */
+function savestory_mask_secret( $val ) {
+	$val = (string) $val;
+	if ( '' === $val ) {
+		return '';
+	}
+	if ( strlen( $val ) <= 4 ) {
+		return '****';
+	}
+	return substr( $val, 0, 4 ) . '****';
+}
+
+/**
+ * Path to yt-dlp binary (default: ~/bin/yt-dlp, must be OUTSIDE webroot).
+ *
+ * @return string
+ */
+function savestory_ytdlp_bin() {
+	$bin = '';
+	if ( defined( 'SAVESTORY_YTDLP_BIN' ) && SAVESTORY_YTDLP_BIN ) {
+		$bin = trim( (string) SAVESTORY_YTDLP_BIN );
+	} elseif ( getenv( 'SAVESTORY_YTDLP_BIN' ) ) {
+		$bin = trim( (string) getenv( 'SAVESTORY_YTDLP_BIN' ) );
+	} else {
+		$home = savestory_get_home_dir();
+		if ( $home ) {
+			$candidate = $home . '/bin/yt-dlp';
+			if ( file_exists( $candidate ) ) {
+				$bin = $candidate;
+			}
+		}
+		if ( ! $bin && function_exists( 'exec' ) ) {
+			$which = '';
+			@exec( 'command -v yt-dlp 2>/dev/null', $which_out, $which_code );
+			if ( 0 === (int) $which_code && ! empty( $which_out[0] ) ) {
+				$which = trim( $which_out[0] );
+			}
+			if ( $which && file_exists( $which ) && ! savestory_is_inside_webroot( $which ) ) {
+				$bin = $which;
+			}
+		}
+		if ( ! $bin && $home ) {
+			$bin = $home . '/bin/yt-dlp';
+		}
+	}
+
+	if ( $bin && savestory_is_inside_webroot( $bin ) ) {
+		error_log( 'SAVESTORY_YTDLP: yt-dlp binary must be outside webroot: ' . $bin );
+		return '';
+	}
+
+	return $bin;
+}
+
+/**
+ * Path to yt-dlp cookies.txt (optional, must be OUTSIDE webroot).
+ *
+ * @return string
+ */
+function savestory_ytdlp_cookies() {
+	$path = '';
+	if ( defined( 'SAVESTORY_YTDLP_COOKIES' ) && SAVESTORY_YTDLP_COOKIES ) {
+		$path = trim( (string) SAVESTORY_YTDLP_COOKIES );
+	} elseif ( getenv( 'SAVESTORY_YTDLP_COOKIES' ) ) {
+		$path = trim( (string) getenv( 'SAVESTORY_YTDLP_COOKIES' ) );
+	}
+
+	if ( ! $path ) {
+		return '';
+	}
+
+	if ( savestory_is_inside_webroot( $path ) ) {
+		error_log( 'SAVESTORY_YTDLP: Rejected cookies.txt inside webroot for security: ' . basename( $path ) );
+		return '';
+	}
+
+	if ( ! is_file( $path ) || ! is_readable( $path ) ) {
+		return '';
+	}
+
+	return $path;
+}
+
+/**
+ * Full proxy URL for yt-dlp and CDN fetches only.
+ *
+ * @return string
+ */
+function savestory_proxy_url() {
+	if ( defined( 'SAVESTORY_PROXY_URL' ) && SAVESTORY_PROXY_URL ) {
+		return trim( (string) SAVESTORY_PROXY_URL );
+	}
+	$env = getenv( 'SAVESTORY_PROXY_URL' );
+	if ( false !== $env && '' !== trim( (string) $env ) ) {
+		return trim( (string) $env );
+	}
+	if ( function_exists( 'savestory_instagram_pick_proxy' ) ) {
+		$p = savestory_instagram_pick_proxy( '' );
+		if ( $p && function_exists( 'savestory_instagram_proxy_url' ) ) {
+			return savestory_instagram_proxy_url( $p );
+		}
+	}
+	return '';
+}
+
+/**
+ * Optional remote extractor service URL (POST {url} -> JSON).
+ *
+ * @return string
+ */
+function savestory_extractor_url() {
+	if ( defined( 'SAVESTORY_EXTRACTOR_URL' ) && SAVESTORY_EXTRACTOR_URL ) {
+		return trim( (string) SAVESTORY_EXTRACTOR_URL );
+	}
+	$env = getenv( 'SAVESTORY_EXTRACTOR_URL' );
+	return ( false !== $env && '' !== trim( (string) $env ) ) ? trim( (string) $env ) : '';
+}
+
+/**
+ * Shared secret token for the optional remote extractor service.
+ *
+ * @return string
+ */
+function savestory_extractor_token() {
+	if ( defined( 'SAVESTORY_EXTRACTOR_TOKEN' ) && SAVESTORY_EXTRACTOR_TOKEN ) {
+		return trim( (string) SAVESTORY_EXTRACTOR_TOKEN );
+	}
+	$env = getenv( 'SAVESTORY_EXTRACTOR_TOKEN' );
+	return ( false !== $env && '' !== trim( (string) $env ) ) ? trim( (string) $env ) : '';
+}
+
+/**
+ * Ensure RapidAPI requests bypass global WordPress HTTP proxy (WP_PROXY_*).
+ */
+add_filter( 'pre_http_send_through_proxy', 'savestory_bypass_proxy_for_rapidapi', 10, 4 );
+function savestory_bypass_proxy_for_rapidapi( $override, $uri, $check, $home ) {
+	if ( ! empty( $check['host'] ) && false !== stripos( $check['host'], 'rapidapi' ) ) {
+		return false;
+	}
+	return $override;
+}
+
+add_action( 'http_api_curl', 'savestory_curl_bypass_proxy_for_rapidapi', 10, 3 );
+function savestory_curl_bypass_proxy_for_rapidapi( $handle, $r, $url ) {
+	$host = parse_url( $url, PHP_URL_HOST );
+	if ( $host && false !== stripos( $host, 'rapidapi' ) ) {
+		curl_setopt( $handle, CURLOPT_PROXY, '' );
+		curl_setopt( $handle, CURLOPT_PROXYPORT, 0 );
+		curl_setopt( $handle, CURLOPT_PROXYUSERPWD, '' );
+	}
+}
+
+/**
+ * Locate ffmpeg if present (used for audio extract / mute video).
+ */
+function savestory_find_ffmpeg() {
+	$candidates = array( 'ffmpeg', '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg' );
+	foreach ( $candidates as $bin ) {
+		if ( function_exists( 'exec' ) ) {
+			$out  = array();
+			$code = 1;
+			try {
+				@exec( 'command -v ' . escapeshellarg( $bin ) . ' 2>/dev/null', $out, $code );
+			} catch ( Throwable $e ) {
+				$code = 1;
+				$out  = array();
+			}
+			if ( 0 === (int) $code && ! empty( $out[0] ) && is_executable( $out[0] ) ) {
+				return $out[0];
+			}
+		}
+		if ( @is_executable( $bin ) ) {
+			return $bin;
+		}
+	}
+	return '';
+}
+
+/**
+ * Temporary directory for processed downloads.
+ */
+function savestory_temp_dir() {
+	$upload = function_exists( 'wp_upload_dir' ) ? wp_upload_dir() : array( 'error' => true );
+	if ( empty( $upload['error'] ) && ! empty( $upload['basedir'] ) ) {
+		$dir = trailingslashit( $upload['basedir'] ) . 'savestory-temp';
+	} else {
+		$dir = get_template_directory() . '/inc/temp';
+	}
+	if ( ! is_dir( $dir ) ) {
+		wp_mkdir_p( $dir );
+	}
+	return $dir;
+}
+
+/**
+ * Delete temp files older than 30 minutes.
+ */
+function savestory_cleanup_temp() {
+	$dir = savestory_temp_dir();
+	$files = @scandir( $dir );
+	if ( ! $files ) {
+		return;
+	}
+	$now = time();
+	foreach ( $files as $file ) {
+		if ( '.' === $file || '..' === $file || '.htaccess' === $file ) {
+			continue;
+		}
+		$path = $dir . '/' . $file;
+		if ( is_file( $path ) && ( $now - filemtime( $path ) ) > 30 * MINUTE_IN_SECONDS ) {
+			@unlink( $path );
+		}
+	}
+}
+
+/**
+ * Sanitize a remote media URL without stripping CDN query signatures.
+ */
+function savestory_sanitize_media_url( $url ) {
+	$url = trim( (string) $url );
+	if ( ! preg_match( '#^https?://#i', $url ) ) {
+		return '';
+	}
+	if ( ! savestory_is_allowed_media_host( $url ) ) {
+		return '';
+	}
+	return $url;
+}
+
+/**
+ * Whether a URL host is a known Instagram / Meta CDN (SSRF guard).
+ */
+function savestory_is_allowed_media_host( $url ) {
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	if ( '' === $host ) {
+		return false;
+	}
+	$allowed = array(
+		'instagram.com',
+		'cdninstagram.com',
+		'fbcdn.net',
+		'facebook.com',
+		'fb.com',
+		'threads.net',
+		'threads.com',
+		'rapidapi.com',
+	);
+	foreach ( $allowed as $suffix ) {
+		if ( $host === $suffix || substr( $host, -strlen( '.' . $suffix ) ) === '.' . $suffix ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether the input is a public Instagram reel / video / post URL.
+ */
+function savestory_is_instagram_media_url( $url ) {
+	return (bool) preg_match( '#(?:https?://)?(?:www\.)?instagram\.com/(?:reel|reels|p|share|tv)/#i', $url );
+}
+
+/**
+ * Phase 2: Strict normalization and validation for Instagram Reel / Post URLs.
+ *
+ * Accepts only: https://(www.)instagram.com/(reel|reels|p|tv)/<shortcode>/
+ * Rejects other hosts, other paths, dangerous schemes (javascript:, file: etc), and IPs.
+ * Strips query string & fragment, forces host www.instagram.com, and forces trailing slash.
+ *
+ * @param string $raw
+ * @return array{canonical_url:string,shortcode:string,type:string,0:string,1:string}|WP_Error
+ */
+function savestory_normalize_reel_url( $raw ) {
+	if ( ! is_string( $raw ) ) {
+		return new WP_Error( 'invalid_url', 'URL must be a valid string.' );
+	}
+
+	$clean = trim( $raw );
+	$clean = preg_replace( '/^@+/', '', $clean );
+	$clean = preg_replace( '/[\s,.;]+$/u', '', $clean );
+	$clean = trim( $clean, " \t\n\r\0\x0B\"'" );
+
+	if ( '' === $clean ) {
+		return new WP_Error( 'empty_url', 'Please enter an Instagram Reel URL.' );
+	}
+
+	// Reject dangerous schemes explicitly
+	if ( preg_match( '#^(javascript|file|data|phar|php|ftp|mailto):#i', $clean ) ) {
+		return new WP_Error( 'invalid_url', 'Invalid URL protocol.' );
+	}
+
+	// Auto-prefix https:// if scheme is missing
+	if ( ! preg_match( '#^https?://#i', $clean ) ) {
+		$clean = 'https://' . ltrim( $clean, '/' );
+	}
+
+	$parsed = wp_parse_url( $clean );
+	if ( ! $parsed || empty( $parsed['host'] ) || empty( $parsed['path'] ) ) {
+		return new WP_Error( 'invalid_url', 'Invalid URL format.' );
+	}
+
+	$host = strtolower( trim( $parsed['host'] ) );
+
+	// Reject IP addresses (IPv4 / IPv6)
+	if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+		return new WP_Error( 'invalid_url', 'IP address hosts are not allowed.' );
+	}
+
+	// Accept only instagram.com or www.instagram.com
+	if ( 'instagram.com' !== $host && 'www.instagram.com' !== $host ) {
+		return new WP_Error( 'invalid_url', 'Only Instagram URLs are supported.' );
+	}
+
+	// Path must match /(reel|reels|p|tv)/<shortcode>/ or /<username>/(reel|reels|p|tv)/<shortcode>/
+	$path = trim( $parsed['path'], '/' );
+	$segments = array_values( array_filter( explode( '/', $path ), 'strlen' ) );
+
+	$type      = '';
+	$shortcode = '';
+
+	if ( count( $segments ) >= 2 && in_array( strtolower( $segments[0] ), array( 'reel', 'reels', 'p', 'tv' ), true ) ) {
+		$type      = strtolower( $segments[0] );
+		$shortcode = $segments[1];
+	} elseif ( count( $segments ) >= 3 && in_array( strtolower( $segments[1] ), array( 'reel', 'reels', 'p', 'tv' ), true ) ) {
+		$type      = strtolower( $segments[1] );
+		$shortcode = $segments[2];
+	} else {
+		return new WP_Error( 'invalid_url', 'Invalid Instagram Reel URL. URL must contain /reel/, /reels/, /p/, or /tv/.' );
+	}
+
+	// Validate shortcode format: Instagram shortcodes are base64url characters [A-Za-z0-9_-]
+	if ( ! preg_match( '/^[A-Za-z0-9_-]{3,40}$/', $shortcode ) ) {
+		return new WP_Error( 'invalid_url', 'Invalid Instagram shortcode format.' );
+	}
+
+	// Canonical path type: normalize 'reels' and 'tv' to 'reel'
+	$canonical_type = ( 'p' === $type ) ? 'p' : 'reel';
+	$canonical_url  = 'https://www.instagram.com/' . $canonical_type . '/' . $shortcode . '/';
+
+	return array(
+		'canonical_url' => $canonical_url,
+		'shortcode'     => $shortcode,
+		'type'          => $canonical_type,
+		0               => $canonical_url,
+		1               => $shortcode,
+	);
+}
+
+/**
+ * Normalize an Instagram URL. Mirrors extractor.py normalize_instagram_url().
+ *
+ * @return array{0:?string,1:string,2:?string} normalized, shortcode/error, type
+ */
+function savestory_normalize_instagram_url( $url ) {
+	$clean = trim( (string) $url );
+	$clean = preg_replace( '/^@+/', '', $clean );
+	// Paste artifacts: trailing commas, periods, quotes, extra spaces.
+	$clean = preg_replace( '/[\s,.;]+$/u', '', $clean );
+	$clean = trim( $clean, " \t\n\r\0\x0B\"'" );
+	if ( '' === $clean ) {
+		return array( null, 'Empty URL provided', 'reel' );
+	}
+
+	$threads = array();
+	if ( preg_match( '#(?:https?://)?(?:www\.)?threads\.(?:net|com)/(?:t|@[\w.-]+/post|share)/([A-Za-z0-9_-]+)#i', $clean, $threads ) ) {
+		$shortcode  = $threads[1];
+		$normalized = 'https://www.threads.net/t/' . $shortcode;
+		return array( $normalized, $shortcode, 'threads' );
+	}
+
+	$reserved = array( 'reel', 'reels', 'p', 'tv', 'share', 'explore', 'stories', 'accounts', 'direct' );
+
+	$named = array();
+	if ( preg_match( '#(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]+)/(reel|reels|p|tv)/([A-Za-z0-9_-]+)#i', $clean, $named ) ) {
+		$maybe_user = strtolower( $named[1] );
+		if ( ! in_array( $maybe_user, $reserved, true ) ) {
+			$type      = strtolower( $named[2] );
+			$shortcode = $named[3];
+			$normalized = ( 'p' === $type ) ? 'https://www.instagram.com/p/' . $shortcode . '/' : 'https://www.instagram.com/reel/' . $shortcode . '/';
+			return array( $normalized, $shortcode, $type );
+		}
+	}
+
+	$profile = array();
+	if ( preg_match( '#(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]+)/?(?:\?.*)?$#i', $clean, $profile ) ) {
+		$username = $profile[1];
+		if ( ! in_array( strtolower( $username ), $reserved, true ) ) {
+			return array( 'https://www.instagram.com/' . $username . '/', $username, 'profile' );
+		}
+	}
+
+	if ( ! preg_match( '#instagram\.com#i', $clean ) && preg_match( '#^[A-Za-z0-9._]+$#', $clean ) ) {
+		return array( 'https://www.instagram.com/' . $clean . '/', $clean, 'profile' );
+	}
+
+	$match = array();
+	if ( ! preg_match( '#(?:https?://)?(?:www\.)?instagram\.com/(reel|reels|p|share|tv)/([A-Za-z0-9_-]+)#i', $clean, $match ) ) {
+		if ( preg_match( '#threads\.(?:net|com)#i', $clean ) ) {
+			return array( null, 'Please enter a valid Threads post URL (video or photo).', null );
+		}
+		return array( null, 'Invalid URL. Please enter a valid public Instagram photo, Reel, or profile link.', null );
+	}
+
+	$type      = strtolower( $match[1] );
+	$shortcode = $match[2];
+	if ( 'p' === $type ) {
+		$normalized = 'https://www.instagram.com/p/' . $shortcode . '/';
+	} else {
+		$normalized = 'https://www.instagram.com/reel/' . $shortcode . '/';
+	}
+
+	return array( $normalized, $shortcode, $type );
+}
+
+/**
+ * Browser-like GET. Instagram origins go through proxy rotation + retries.
+ */
+function savestory_http_get( $url, $timeout = 20, $extra_headers = array() ) {
+	if ( function_exists( 'savestory_is_instagram_origin' ) && savestory_is_instagram_origin( $url ) ) {
+		return savestory_instagram_http_get( $url, $timeout, $extra_headers );
+	}
+	return wp_remote_get(
+		$url,
+		array(
+			'timeout'     => $timeout,
+			'redirection' => 5,
+			'user-agent'  => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+			'headers'     => array_merge(
+				array(
+					'Accept'          => 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+					'Accept-Language' => 'en-US,en;q=0.9',
+				),
+				is_array( $extra_headers ) ? $extra_headers : array()
+			),
+			'sslverify'   => true,
+		)
+	);
+}
+
+/**
+ * Decode HTML entities in scraped text.
+ */
+function savestory_decode_meta( $value ) {
+	$value = html_entity_decode( (string) $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+	return trim( str_replace( array( '\\n', '\\/' ), array( "\n", '/' ), $value ) );
+}
+
+/**
+ * Optional RapidAPI path from the zip project.
+ */
+function savestory_rapidapi_key() {
+	if ( defined( 'SAVESTORY_RAPIDAPI_KEY' ) && SAVESTORY_RAPIDAPI_KEY && 'your_rapidapi_key_here' !== SAVESTORY_RAPIDAPI_KEY ) {
+		return trim( (string) SAVESTORY_RAPIDAPI_KEY );
+	}
+	$env = getenv( 'SAVESTORY_RAPIDAPI_KEY' );
+	if ( $env && 'your_rapidapi_key_here' !== $env ) {
+		return trim( (string) $env );
+	}
+	$env_legacy = getenv( 'RAPIDAPI_KEY' );
+	if ( $env_legacy && 'your_rapidapi_key_here' !== $env_legacy ) {
+		return trim( (string) $env_legacy );
+	}
+	$option = get_option( 'savestory_rapidapi_key' );
+	return ( $option && 'your_rapidapi_key_here' !== $option ) ? trim( (string) $option ) : '';
+}
+
+/**
+ * Run a shell command and return stdout.
+ *
+ * @return array{code:int,stdout:string,stderr:string}
+ */
+function savestory_run_cmd( $command, $timeout = 60 ) {
+	if ( ! function_exists( 'proc_open' ) ) {
+		return array( 'code' => 1, 'stdout' => '', 'stderr' => 'Process execution is disabled on this server.' );
+	}
+
+	$descriptors = array(
+		0 => array( 'pipe', 'r' ),
+		1 => array( 'pipe', 'w' ),
+		2 => array( 'pipe', 'w' ),
+	);
+
+	try {
+		$process = @proc_open( $command, $descriptors, $pipes );
+	} catch ( Throwable $e ) {
+		return array( 'code' => 1, 'stdout' => '', 'stderr' => $e->getMessage() );
+	}
+
+	if ( ! is_resource( $process ) ) {
+		return array( 'code' => 1, 'stdout' => '', 'stderr' => 'Unable to start process.' );
+	}
+
+	fclose( $pipes[0] );
+	stream_set_blocking( $pipes[1], false );
+	stream_set_blocking( $pipes[2], false );
+
+	$stdout  = '';
+	$stderr  = '';
+	$started = time();
+
+	while ( true ) {
+		$status = @proc_get_status( $process );
+		$stdout .= (string) @stream_get_contents( $pipes[1] );
+		$stderr .= (string) @stream_get_contents( $pipes[2] );
+		if ( ! is_array( $status ) || empty( $status['running'] ) ) {
+			break;
+		}
+		if ( ( time() - $started ) > $timeout ) {
+			@proc_terminate( $process, 9 );
+			break;
+		}
+		usleep( 80000 );
+	}
+
+	$stdout .= (string) @stream_get_contents( $pipes[1] );
+	$stderr .= (string) @stream_get_contents( $pipes[2] );
+	fclose( $pipes[1] );
+	fclose( $pipes[2] );
+	$code = @proc_close( $process );
+
+	return array(
+		'code'   => (int) $code,
+		'stdout' => (string) $stdout,
+		'stderr' => (string) $stderr,
+	);
+}
+
+/**
+ * Phase 3: Check availability of yt-dlp.
+ *
+ * @return bool
+ */
+function savestory_is_ytdlp_available() {
+	if ( ! function_exists( 'proc_open' ) ) {
+		return false;
+	}
+	$disabled = (string) ini_get( 'disable_functions' );
+	if ( $disabled ) {
+		$arr = array_map( 'trim', explode( ',', $disabled ) );
+		if ( in_array( 'proc_open', $arr, true ) ) {
+			return false;
+		}
+	}
+	$bin = savestory_ytdlp_bin();
+	if ( ! $bin || ! file_exists( $bin ) || ! is_executable( $bin ) ) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Mask proxy credentials or secrets in text before logging.
+ *
+ * @param string $text
+ * @return string
+ */
+function savestory_mask_sensitive_text( $text ) {
+	if ( ! is_string( $text ) || '' === $text ) {
+		return '';
+	}
+	return preg_replace_callback(
+		'#([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@\s]+)(?::([^@\s]+))?@#i',
+		function ( $m ) {
+			$scheme      = $m[1];
+			$user        = $m[2];
+			$pass        = isset( $m[3] ) ? $m[3] : '';
+			$masked_user = strlen( $user ) > 2 ? substr( $user, 0, 2 ) . '****' : '****';
+			$masked_pass = $pass ? ':****' : '';
+			return $scheme . $masked_user . $masked_pass . '@';
+		},
+		$text
+	);
+}
+
+/**
+ * Map yt-dlp stderr output to standardized error code.
+ *
+ * @param string $stderr
+ * @return string
+ */
+function savestory_classify_ytdlp_error( $stderr ) {
+	$lower = strtolower( (string) $stderr );
+
+	if ( false !== strpos( $lower, 'private' ) || false !== strpos( $lower, 'login required' ) || false !== strpos( $lower, 'only available for registered' ) || false !== strpos( $lower, 'registered users who follow' ) || false !== strpos( $lower, 'sign in' ) ) {
+		return 'private_or_login_required';
+	}
+
+	if ( false !== strpos( $lower, 'empty media response' ) || false !== strpos( $lower, 'media cannot be found' ) || false !== strpos( $lower, 'not found' ) || false !== strpos( $lower, '404' ) || false !== strpos( $lower, 'does not exist' ) || false !== strpos( $lower, 'video unavailable' ) || false !== strpos( $lower, 'could not be loaded' ) ) {
+		return 'not_found';
+	}
+
+	if ( false !== strpos( $lower, '429' ) || false !== strpos( $lower, 'rate limit' ) || false !== strpos( $lower, 'too many requests' ) || false !== strpos( $lower, 'please wait a few minutes' ) || false !== strpos( $lower, 'checkpoint' ) ) {
+		return 'rate_limited';
+	}
+
+	if ( false !== strpos( $lower, 'timed out' ) || false !== strpos( $lower, 'timeout' ) || false !== strpos( $lower, 'connection timed out' ) ) {
+		return 'timeout';
+	}
+
+	if ( false !== strpos( $lower, 'unsupported url' ) || false !== strpos( $lower, 'not a valid url' ) ) {
+		return 'unsupported';
+	}
+
+	return 'unknown';
+}
+
+/**
+ * Phase 3: Extract Instagram Reel info via yt-dlp.
+ *
+ * Uses proc_open with an argument array, hard 25s timeout, 2MB buffer cap,
+ * safe JSON decoding, and standardized error mapping.
+ *
+ * @param string $canonical_url
+ * @param string $shortcode
+ * @return array|WP_Error
+ */
+function savestory_extract_via_ytdlp( $canonical_url, $shortcode = '' ) {
+	if ( ! savestory_is_ytdlp_available() ) {
+		return new WP_Error( 'ytdlp_unavailable', 'yt-dlp is not available or executable.' );
+	}
+
+	$bin = savestory_ytdlp_bin();
+
+	if ( '' === $shortcode ) {
+		if ( preg_match( '#/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)#i', $canonical_url, $m ) ) {
+			$shortcode = $m[1];
+		}
+	}
+
+	// Argument array: no shell string, no shell_exec
+	$args = array(
+		$bin,
+		'-j',
+		'--no-warnings',
+		'--no-playlist',
+		'--socket-timeout',
+		'10',
+	);
+
+	$proxy = savestory_proxy_url();
+	if ( $proxy ) {
+		$args[] = '--proxy';
+		$args[] = $proxy;
+	}
+
+	$cookies = savestory_ytdlp_cookies();
+	if ( $cookies && file_exists( $cookies ) ) {
+		$args[] = '--cookies';
+		$args[] = $cookies;
+	}
+
+	$args[] = $canonical_url;
+
+	$descriptors = array(
+		0 => array( 'pipe', 'r' ),
+		1 => array( 'pipe', 'w' ),
+		2 => array( 'pipe', 'w' ),
+	);
+
+	$pipes = array();
+	$process = @proc_open( $args, $descriptors, $pipes );
+	if ( ! is_resource( $process ) ) {
+		return new WP_Error( 'ytdlp_unavailable', 'Failed to launch yt-dlp process.' );
+	}
+
+	fclose( $pipes[0] );
+	stream_set_blocking( $pipes[1], false );
+	stream_set_blocking( $pipes[2], false );
+
+	$stdout        = '';
+	$stderr        = '';
+	$max_size      = 2 * 1024 * 1024; // 2 MB size cap
+	$timeout       = 25.0; // 25s hard timeout
+	$start_time    = microtime( true );
+	$timed_out     = false;
+	$size_exceeded = false;
+
+	while ( true ) {
+		$read = array();
+		if ( is_resource( $pipes[1] ) && ! feof( $pipes[1] ) ) {
+			$read[] = $pipes[1];
+		}
+		if ( is_resource( $pipes[2] ) && ! feof( $pipes[2] ) ) {
+			$read[] = $pipes[2];
+		}
+
+		if ( empty( $read ) ) {
+			break;
+		}
+
+		$write    = null;
+		$except   = null;
+		$selected = @stream_select( $read, $write, $except, 0, 100000 ); // 100ms
+
+		if ( false === $selected ) {
+			break;
+		}
+
+		if ( $selected > 0 ) {
+			foreach ( $read as $pipe ) {
+				$chunk = fread( $pipe, 16384 );
+				if ( false !== $chunk && '' !== $chunk ) {
+					if ( $pipe === $pipes[1] ) {
+						$stdout .= $chunk;
+					} else {
+						$stderr .= $chunk;
+					}
+				}
+			}
+		}
+
+		if ( strlen( $stdout ) > $max_size || strlen( $stderr ) > $max_size ) {
+			$size_exceeded = true;
+			break;
+		}
+
+		if ( ( microtime( true ) - $start_time ) > $timeout ) {
+			$timed_out = true;
+			break;
+		}
+
+		$status = proc_get_status( $process );
+		if ( ! $status['running'] && empty( $read ) ) {
+			break;
+		}
+	}
+
+	// Drain remaining buffers
+	if ( is_resource( $pipes[1] ) ) {
+		while ( ! feof( $pipes[1] ) && strlen( $stdout ) <= $max_size ) {
+			$c = fread( $pipes[1], 16384 );
+			if ( false === $c || '' === $c ) {
+				break;
+			}
+			$stdout .= $c;
+		}
+		fclose( $pipes[1] );
+	}
+	if ( is_resource( $pipes[2] ) ) {
+		while ( ! feof( $pipes[2] ) && strlen( $stderr ) <= $max_size ) {
+			$c = fread( $pipes[2], 16384 );
+			if ( false === $c || '' === $c ) {
+				break;
+			}
+			$stderr .= $c;
+		}
+		fclose( $pipes[2] );
+	}
+
+	if ( $timed_out || $size_exceeded ) {
+		@proc_terminate( $process );
+		usleep( 200000 );
+		$status = proc_get_status( $process );
+		if ( $status['running'] ) {
+			@proc_terminate( $process, 9 );
+		}
+		proc_close( $process );
+
+		$code = $timed_out ? 'timeout' : 'size_exceeded';
+		$msg  = $timed_out ? 'Extraction request timed out after 25s.' : 'Extractor output exceeded maximum allowed size.';
+		error_log( 'SAVESTORY_YTDLP code=' . $code . ' url=' . $canonical_url );
+		return new WP_Error( $code, $msg );
+	}
+
+	$exit_code = proc_close( $process );
+
+	$stdout = trim( $stdout );
+	$stderr = trim( $stderr );
+
+	// Parse JSON safely
+	$json_data = null;
+	if ( '' !== $stdout ) {
+		$decoded = json_decode( $stdout, true );
+		if ( is_array( $decoded ) && ( ! empty( $decoded['formats'] ) || ! empty( $decoded['url'] ) || ! empty( $decoded['entries'] ) || ! empty( $decoded['thumbnail'] ) ) ) {
+			$json_data = $decoded;
+		}
+	}
+
+	if ( $json_data ) {
+		$payload = savestory_payload_from_ytdlp( $json_data, $canonical_url, $shortcode );
+		if ( is_array( $payload ) && ! empty( $payload['success'] ) ) {
+			return $payload;
+		}
+	}
+
+	// Map failure from stderr to error codes
+	$code = savestory_classify_ytdlp_error( $stderr );
+	$stderr_masked = savestory_mask_sensitive_text( $stderr );
+	$stderr_tail   = substr( $stderr_masked, -300 );
+
+	error_log( 'SAVESTORY_YTDLP failure code=' . $code . ' exit=' . $exit_code . ' err=' . $stderr_tail );
+
+	$user_messages = array(
+		'private_or_login_required' => 'This post is from a private account or requires login. Only public Reels can be downloaded.',
+		'not_found'                 => 'This Instagram Reel could not be found. Please check the link and make sure it is public.',
+		'rate_limited'              => 'Instagram is currently limiting requests. Please wait a moment and try again.',
+		'timeout'                   => 'Extraction request timed out. Please try again.',
+		'unsupported'               => 'This URL format is not supported. Please provide a standard Instagram Reel link.',
+		'unknown'                   => 'Unable to extract Reel media. Please try again later.',
+	);
+
+	$msg = isset( $user_messages[ $code ] ) ? $user_messages[ $code ] : $user_messages['unknown'];
+
+	return new WP_Error( $code, $msg, array( 'stderr' => $stderr_tail ) );
+}
+
+/**
+ * Map yt-dlp JSON into the zip project's frontend payload.
+ */
+function savestory_payload_from_ytdlp( $info, $normalized_url, $shortcode ) {
+	$title    = ! empty( $info['title'] ) ? $info['title'] : 'Instagram Reel (' . $shortcode . ')';
+	$caption  = isset( $info['description'] ) ? (string) $info['description'] : '';
+	$uploader = '';
+	if ( ! empty( $info['uploader'] ) ) {
+		$uploader = $info['uploader'];
+	} elseif ( ! empty( $info['channel'] ) ) {
+		$uploader = $info['channel'];
+	} elseif ( ! empty( $info['uploader_id'] ) ) {
+		$uploader = $info['uploader_id'];
+	}
+	$duration = isset( $info['duration'] ) ? (float) $info['duration'] : 0;
+	$formats  = isset( $info['formats'] ) && is_array( $info['formats'] ) ? $info['formats'] : array();
+
+	$video_formats = array();
+	foreach ( $formats as $format ) {
+		$vcodec = isset( $format['vcodec'] ) ? $format['vcodec'] : '';
+		$acodec = isset( $format['acodec'] ) ? $format['acodec'] : '';
+		$ext    = isset( $format['ext'] ) ? $format['ext'] : '';
+		$is_video = ( $vcodec && 'none' !== $vcodec ) || ( 'mp4' === $ext && in_array( (string) ( $format['format_id'] ?? '' ), array( '1', '2', '3' ), true ) );
+		if ( ! $is_video ) {
+			continue;
+		}
+		$video_formats[] = array(
+			'format_id' => $format['format_id'] ?? 'default',
+			'ext'       => $ext ? $ext : 'mp4',
+			'width'     => (int) ( $format['width'] ?? 0 ),
+			'height'    => (int) ( $format['height'] ?? 0 ),
+			'tbr'       => (float) ( $format['tbr'] ?? 0 ),
+			'url'       => $format['url'] ?? '',
+			'filesize'  => (int) ( $format['filesize'] ?? $format['filesize_approx'] ?? 0 ),
+			'has_audio' => ( $acodec && 'none' !== $acodec ),
+		);
+	}
+
+	$photos = array();
+	if ( ! empty( $info['entries'] ) && is_array( $info['entries'] ) ) {
+		foreach ( $info['entries'] as $idx => $entry ) {
+			if ( ! $entry ) {
+				continue;
+			}
+			$best = savestory_best_image_from_info( $entry );
+			if ( $best ) {
+				$photos[] = array(
+					'id'          => 'photo_' . ( $idx + 1 ),
+					'index'       => $idx + 1,
+					'url'         => $best['url'],
+					'preview_url' => $best['url'],
+					'width'       => $best['width'],
+					'height'      => $best['height'],
+					'description' => 'Slide ' . ( $idx + 1 ) . ' - Full Resolution JPG',
+				);
+			}
+		}
+	}
+	if ( ! $photos ) {
+		$best = savestory_best_image_from_info( $info );
+		if ( $best ) {
+			$photos[] = array(
+				'id'          => 'photo_1',
+				'index'       => 1,
+				'url'         => $best['url'],
+				'preview_url' => $best['url'],
+				'width'       => $best['width'],
+				'height'      => $best['height'],
+				'description' => 'Original Full Resolution JPG',
+			);
+		}
+	}
+
+	if ( ! $video_formats ) {
+		$primary = $info['url'] ?? '';
+		if ( $primary && ( false !== strpos( $primary, 'mp4' ) || ( isset( $info['ext'] ) && 'mp4' === $info['ext'] ) ) ) {
+			$video_formats[] = array(
+				'format_id' => 'default',
+				'ext'       => 'mp4',
+				'width'     => 1080,
+				'height'    => 1920,
+				'tbr'       => 0,
+				'url'       => $primary,
+				'filesize'  => 0,
+				'has_audio' => true,
+			);
+		} elseif ( $photos ) {
+			return array(
+				'success'             => true,
+				'media_type'          => 'photo',
+				'shortcode'           => $shortcode,
+				'title'               => $title,
+				'caption'             => $caption,
+				'uploader'            => $uploader,
+				'thumbnail'           => $photos[0]['url'],
+				'photos'              => $photos,
+				'is_carousel'         => count( $photos ) > 1,
+				'photo_count'         => count( $photos ),
+				'both_qualities'      => array(),
+				'video_only_qualities' => array(),
+				'audio_qualities'     => array(),
+				'original_url'        => $normalized_url,
+			);
+		} else {
+			return null;
+		}
+	}
+
+	$preview_url = '';
+	foreach ( $video_formats as $vf ) {
+		if ( ! empty( $vf['has_audio'] ) && ! empty( $vf['url'] ) ) {
+			$preview_url = $vf['url'];
+			break;
+		}
+	}
+	if ( ! $preview_url ) {
+		$preview_url = $video_formats[0]['url'] ?? '';
+	}
+
+	// Prioritize progressive formats with video AND audio, then sort by resolution
+	usort(
+		$video_formats,
+		function ( $a, $b ) {
+			$a_audio = ! empty( $a['has_audio'] ) ? 1 : 0;
+			$b_audio = ! empty( $b['has_audio'] ) ? 1 : 0;
+			if ( $a_audio !== $b_audio ) {
+				return $b_audio <=> $a_audio;
+			}
+			if ( $a['height'] === $b['height'] ) {
+				if ( $a['width'] === $b['width'] ) {
+					return $b['tbr'] <=> $a['tbr'];
+				}
+				return $b['width'] <=> $a['width'];
+			}
+			return $b['height'] <=> $a['height'];
+		}
+	);
+
+	$has_progressive = false;
+	foreach ( $video_formats as $vf ) {
+		if ( ! empty( $vf['has_audio'] ) ) {
+			$has_progressive = true;
+			break;
+		}
+	}
+
+	$unique = array();
+	foreach ( $video_formats as $format ) {
+		$distinct = true;
+		foreach ( $unique as $existing ) {
+			if ( $existing['height'] === $format['height'] && $existing['width'] === $format['width'] ) {
+				if ( $existing['tbr'] > 0 && $format['tbr'] > 0 ) {
+					$ratio = abs( $existing['tbr'] - $format['tbr'] ) / max( $existing['tbr'], $format['tbr'] );
+					if ( $ratio < 0.25 ) {
+						$distinct = false;
+						break;
+					}
+				} else {
+					$distinct = false;
+					break;
+				}
+			}
+		}
+		if ( $distinct ) {
+			$unique[] = $format;
+		}
+	}
+	if ( ! $unique ) {
+		$unique = array_slice( $video_formats, 0, 1 );
+	}
+
+	$qualities = array();
+	if ( 1 === count( $unique ) ) {
+		$f = $unique[0];
+		$qualities[] = savestory_quality_row( 'hd', $f, 'HD Video', 'Highest available source video quality' );
+	} elseif ( 2 === count( $unique ) ) {
+		$qualities[] = savestory_quality_row( 'hd', $unique[0], 'HD Video', 'Highest available video quality' );
+		$qualities[] = savestory_quality_row( 'standard', $unique[1], 'Standard Quality', 'Optimized file size for fast download' );
+	} else {
+		$mid = (int) floor( count( $unique ) / 2 );
+		$qualities[] = savestory_quality_row( 'hd', $unique[0], 'HD Video', 'Download highest available video quality' );
+		$qualities[] = savestory_quality_row( 'medium', $unique[ $mid ], 'Medium Quality', 'Balanced high quality and file size' );
+		$qualities[] = savestory_quality_row( 'standard', $unique[ count( $unique ) - 1 ], 'Standard Quality', 'Lowest file size standard video' );
+	}
+
+	$both       = array();
+	$video_only = array();
+	foreach ( $qualities as $q ) {
+		$label = $q['quality_label'];
+		$both[] = array(
+			'id'            => 'both_' . $q['id'],
+			'raw_quality'   => $q['id'],
+			'name'          => $q['name'] . ' + Audio',
+			'quality_label' => $label,
+			'format'        => 'MP4',
+			'resolution'    => $q['resolution'],
+			'description'   => $q['description'] . ' with synchronized sound',
+			'filesize'      => $q['filesize'],
+			'direct_url'    => $q['direct_url'],
+			'file_ext'      => 'mp4',
+		);
+		$video_only[] = array(
+			'id'            => 'video_only_' . $q['id'],
+			'raw_quality'   => $q['id'],
+			'name'          => $q['name'] . ' (No Sound)',
+			'quality_label' => $label . ' (Mute)',
+			'format'        => 'MP4',
+			'resolution'    => $q['resolution'],
+			'description'   => $q['description'] . ' without audio track',
+			'filesize'      => $q['filesize'],
+			'direct_url'    => $q['direct_url'],
+			'file_ext'      => 'mp4',
+		);
+	}
+
+	$audio_title = '';
+	if ( ! empty( $info['track'] ) ) {
+		$audio_title = $info['track'];
+	} elseif ( $uploader ) {
+		$audio_title = 'Original Audio - ' . $uploader;
+	} else {
+		$audio_title = 'Original Audio';
+	}
+
+	return array(
+		'success'              => true,
+		'media_type'           => 'video',
+		'shortcode'            => $shortcode,
+		'title'                => $title,
+		'caption'              => $caption,
+		'uploader'             => $uploader,
+		'audio_title'          => $audio_title,
+		'duration'             => $duration,
+		'preview_url'          => $preview_url,
+		'is_progressive'       => $has_progressive,
+		'stream_note'          => $has_progressive ? '' : 'Separate video and audio streams; best combined format available.',
+		'thumbnail'            => $photos ? $photos[0]['url'] : ( $info['thumbnail'] ?? '' ),
+		'photos'               => $photos,
+		'both_qualities'       => $both,
+		'video_only_qualities' => $video_only,
+		'audio_qualities'      => array(
+			array(
+				'id'            => 'audio_hq',
+				'raw_quality'   => 'hq',
+				'name'          => 'Original Audio (HQ)',
+				'quality_label' => '320 kbps',
+				'format'        => 'MP3',
+				'description'   => 'High fidelity MP3 audio track extracted from Reel',
+				'file_ext'      => 'mp3',
+			),
+			array(
+				'id'            => 'audio_standard',
+				'raw_quality'   => 'standard',
+				'name'          => 'Standard Audio',
+				'quality_label' => '128 kbps',
+				'format'        => 'MP3',
+				'description'   => 'Fast download standard MP3 audio',
+				'file_ext'      => 'mp3',
+			),
+		),
+		'original_url'         => $normalized_url,
+	);
+}
+
+/**
+ * Pick the largest image from yt-dlp thumbnail fields.
+ */
+function savestory_best_image_from_info( $info ) {
+	$best = null;
+	if ( ! empty( $info['thumbnails'] ) && is_array( $info['thumbnails'] ) ) {
+		foreach ( $info['thumbnails'] as $thumb ) {
+			if ( empty( $thumb['url'] ) ) {
+				continue;
+			}
+			$width  = (int) ( $thumb['width'] ?? 0 );
+			$height = (int) ( $thumb['height'] ?? 0 );
+			$score  = $width * $height;
+			if ( ! $best || $score >= $best['score'] ) {
+				$best = array(
+					'url'    => $thumb['url'],
+					'width'  => $width ? $width : 1080,
+					'height' => $height ? $height : 1350,
+					'score'  => $score,
+				);
+			}
+		}
+	}
+	if ( ! $best && ! empty( $info['thumbnail'] ) ) {
+		$best = array(
+			'url'    => $info['thumbnail'],
+			'width'  => (int) ( $info['width'] ?? 1080 ),
+			'height' => (int) ( $info['height'] ?? 1350 ),
+			'score'  => 0,
+		);
+	}
+	if ( ! $best && ! empty( $info['url'] ) && preg_match( '/\.(?:jpg|jpeg|png|webp)/i', $info['url'] ) ) {
+		$best = array(
+			'url'    => $info['url'],
+			'width'  => (int) ( $info['width'] ?? 1080 ),
+			'height' => (int) ( $info['height'] ?? 1350 ),
+			'score'  => 0,
+		);
+	}
+	return $best;
+}
+
+/**
+ * Standard photo-post payload.
+ */
+function savestory_photo_payload( $shortcode, $normalized_url, $photos, $caption = '', $uploader = '', $title = '' ) {
+	if ( ! $photos ) {
+		return null;
+	}
+	return array(
+		'success'              => true,
+		'media_type'           => 'photo',
+		'shortcode'            => $shortcode,
+		'title'                => $title ? $title : ( $uploader ? 'Instagram Photo by ' . $uploader : 'Instagram Photo (' . $shortcode . ')' ),
+		'caption'              => $caption,
+		'uploader'             => $uploader,
+		'audio_title'          => $uploader ? 'Photo by @' . ltrim( $uploader, '@' ) : 'Instagram Photo',
+		'thumbnail'            => $photos[0]['url'],
+		'photos'               => $photos,
+		'is_carousel'          => count( $photos ) > 1,
+		'photo_count'          => count( $photos ),
+		'both_qualities'       => array(),
+		'video_only_qualities' => array(),
+		'audio_qualities'      => array(),
+		'original_url'         => $normalized_url,
+	);
+}
+
+/**
+ * Convert an Instagram shortcode to a numeric media id.
+ */
+function savestory_shortcode_to_media_id( $shortcode ) {
+	$alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+	$id       = 0;
+	$length   = strlen( $shortcode );
+	for ( $i = 0; $i < $length; $i++ ) {
+		$pos = strpos( $alphabet, $shortcode[ $i ] );
+		if ( false === $pos ) {
+			return '';
+		}
+		$id = ( $id * 64 ) + $pos;
+	}
+	return (string) $id;
+}
+
+/**
+ * Ask Instagram whether a media id exists (public ruling API).
+ *
+ * @return string ok|not_found|unknown
+ */
+function savestory_instagram_ruling( $shortcode ) {
+	$media_id = savestory_shortcode_to_media_id( $shortcode );
+	if ( ! $media_id ) {
+		return 'unknown';
+	}
+	$response = savestory_http_get(
+		'https://www.instagram.com/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=' . rawurlencode( $media_id ),
+		15,
+		array(
+			'X-IG-WWW-Claim'   => '0',
+			'Accept'           => 'application/json',
+			'X-Requested-With' => 'XMLHttpRequest',
+		)
+	);
+	if ( is_wp_error( $response ) ) {
+		return 'unknown';
+	}
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	$body = (string) wp_remote_retrieve_body( $response );
+	$data = json_decode( $body, true );
+	if ( is_array( $data ) && isset( $data['status'] ) && 'ok' === $data['status'] ) {
+		return 'ok';
+	}
+	if ( 404 === $code || ( is_array( $data ) && false !== strpos( strtolower( $body ), 'cannot be found' ) ) ) {
+		return 'not_found';
+	}
+	return 'unknown';
+}
+
+/**
+ * One quality row helper.
+ */
+function savestory_quality_row( $id, $format, $name, $description ) {
+	$height = (int) $format['height'];
+	$width  = (int) $format['width'];
+	return array(
+		'id'            => $id,
+		'format_id'     => $format['format_id'],
+		'name'          => $name,
+		'quality_label' => $height > 0 ? $height . 'p' : 'Best Available',
+		'resolution'    => $width ? $width . 'x' . $height : 'Original',
+		'description'   => $description,
+		'filesize'      => $format['filesize'],
+		'direct_url'    => $format['url'],
+	);
+}
+
+/**
+ * Public HTML scrape fallback (og:video / embed / JSON), same idea as extractor.py.
+ */
+function savestory_extract_via_html( $normalized_url, $shortcode ) {
+	$pages = array(
+		$normalized_url,
+		'https://www.instagram.com/p/' . $shortcode . '/embed/captioned/',
+		'https://www.instagram.com/reel/' . $shortcode . '/embed/captioned/',
+	);
+
+	$html    = '';
+	$used    = $normalized_url;
+	foreach ( $pages as $page ) {
+		$response = savestory_http_get( $page );
+		if ( is_wp_error( $response ) ) {
+			continue;
+		}
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = (string) wp_remote_retrieve_body( $response );
+		if ( $code >= 200 && $code < 400 && $body ) {
+			$html = $body;
+			$used = $page;
+			if ( preg_match( '/og:video|video_url|video_versions|<video/i', $html ) ) {
+				break;
+			}
+		}
+	}
+
+	if ( ! $html ) {
+		$kind = function_exists( 'savestory_instagram_last_error_type' ) ? savestory_instagram_last_error_type() : 'UNKNOWN';
+		if ( 'UNKNOWN' !== $kind && function_exists( 'savestory_instagram_error_payload' ) ) {
+			return savestory_instagram_error_payload( $kind, 'reel' );
+		}
+		return null;
+	}
+
+	$lower = strtolower( $html );
+	// Private account copy from Instagram HTML.
+	if ( false !== strpos( $lower, 'this account is private' ) ) {
+		return savestory_instagram_error_payload( 'PRIVATE_ACCOUNT_REEL' );
+	}
+	// Deleted / bad shortcode.
+	if ( false !== strpos( $lower, 'the link you followed may be broken' ) ) {
+		return savestory_instagram_error_payload( 'MEDIA_NOT_FOUND' );
+	}
+	if ( false !== strpos( $lower, 'login_required' ) ) {
+		return savestory_instagram_error_payload( 'PRIVATE_ACCOUNT_REEL' );
+	}
+
+	$video = savestory_first_match(
+		$html,
+		array(
+			'/property="og:video:secure_url"\s+content="([^"]+)"/i',
+			'/property="og:video"\s+content="([^"]+)"/i',
+			'/"video_url"\s*:\s*"([^"]+)"/i',
+			'/"contentUrl"\s*:\s*"([^"]+\.mp4[^"]*)"/i',
+			'/src="(https:\/\/[^"]+\.mp4[^"]*)"/i',
+		)
+	);
+	$image = savestory_first_match(
+		$html,
+		array(
+			'/property="og:image"\s+content="([^"]+)"/i',
+			'/"display_url"\s*:\s*"([^"]+)"/i',
+		)
+	);
+	$desc  = savestory_first_match(
+		$html,
+		array(
+			'/property="og:description"\s+content="([^"]*)"/is',
+			'/name="description"\s+content="([^"]*)"/is',
+		)
+	);
+	$title = savestory_first_match(
+		$html,
+		array(
+			'/property="og:title"\s+content="([^"]*)"/is',
+		)
+	);
+
+	$video = savestory_decode_meta( str_replace( '\\/', '/', $video ) );
+	$image = savestory_decode_meta( str_replace( '\\/', '/', $image ) );
+	$desc  = savestory_decode_meta( $desc );
+	$title = savestory_decode_meta( $title );
+
+	$uploader = '';
+	if ( preg_match( '/\(@([A-Za-z0-9._]+)\)/', $title, $um ) ) {
+		$uploader = $um[1];
+	} elseif ( preg_match( '#instagram\.com/([A-Za-z0-9._]+)/#', $used, $um ) && ! in_array( strtolower( $um[1] ), array( 'reel', 'reels', 'p', 'share', 'tv', 'embed' ), true ) ) {
+		$uploader = $um[1];
+	}
+
+	if ( $title ) {
+		$title = trim( preg_split( '/•/', $title )[0] );
+	}
+
+	if ( ! $video ) {
+		if ( $image ) {
+			$photos = savestory_collect_html_photos( $html, $image );
+			return savestory_photo_payload( $shortcode, $normalized_url, $photos, $desc, $uploader, $title );
+		}
+		return null;
+	}
+
+	$label_res = '1080p HD';
+	$payload   = array(
+		'success'     => true,
+		'media_type'  => 'video',
+		'shortcode'   => $shortcode,
+		'title'       => $title ? $title : 'Instagram Reel (' . $shortcode . ')',
+		'caption'     => $desc,
+		'uploader'    => $uploader,
+		'audio_title' => $uploader ? 'Original Audio - ' . $uploader : 'Original Audio',
+		'duration'    => 0,
+		'preview_url' => $video,
+		'thumbnail'   => $image,
+		'photos'      => $image ? array(
+			array(
+				'id'          => 'photo_1',
+				'index'       => 1,
+				'url'         => $image,
+				'preview_url' => $image,
+			),
+		) : array(),
+		'both_qualities' => array(
+			array(
+				'id'            => 'both_hd',
+				'raw_quality'   => 'hd',
+				'name'          => 'HD Video + Audio',
+				'quality_label' => $label_res,
+				'format'        => 'MP4',
+				'resolution'    => 'Original',
+				'description'   => 'Full HD video with original synchronized sound',
+				'direct_url'    => $video,
+				'file_ext'      => 'mp4',
+			),
+		),
+		'video_only_qualities' => array(
+			array(
+				'id'            => 'video_only_hd',
+				'raw_quality'   => 'hd',
+				'name'          => 'HD Video (No Sound)',
+				'quality_label' => '1080p (Mute)',
+				'format'        => 'MP4',
+				'resolution'    => 'Original',
+				'description'   => 'Highest quality video without audio track',
+				'direct_url'    => $video,
+				'file_ext'      => 'mp4',
+			),
+		),
+		'audio_qualities' => array(
+			array(
+				'id'            => 'audio_hq',
+				'raw_quality'   => 'hq',
+				'name'          => 'Original Audio (HQ)',
+				'quality_label' => '320 kbps',
+				'format'        => 'MP3',
+				'description'   => 'High fidelity MP3 audio track extracted from Reel',
+				'file_ext'      => 'mp3',
+			),
+			array(
+				'id'            => 'audio_standard',
+				'raw_quality'   => 'standard',
+				'name'          => 'Standard Audio',
+				'quality_label' => '128 kbps',
+				'format'        => 'MP3',
+				'description'   => 'Fast download standard MP3 audio',
+				'file_ext'      => 'mp3',
+			),
+		),
+		'original_url' => $normalized_url,
+	);
+
+	return $payload;
+}
+
+/**
+ * Instagram extract via r.jina.ai — used when Instagram HTML is a login wall
+ * (typical on live hosting) and yt-dlp cannot run.
+ */
+function savestory_extract_via_jina_instagram( $normalized_url, $shortcode ) {
+	$page = $normalized_url ? $normalized_url : ( 'https://www.instagram.com/p/' . $shortcode . '/' );
+
+	$need_video = ( false !== strpos( (string) $normalized_url, '/reel' ) );
+
+	if ( $need_video ) {
+		$html   = savestory_jina_get( $page, true );
+		$images = $html ? savestory_threads_images_from_text( $html ) : array();
+		$videos = $html ? savestory_threads_first_video_urls( $html ) : array();
+		$md     = '';
+	} else {
+		$md     = savestory_jina_get( $page, false );
+		$html   = '';
+		$images = $md ? savestory_threads_images_from_text( $md ) : array();
+		$videos = array();
+		if ( ! $images ) {
+			$html   = savestory_jina_get( $page, true );
+			$images = savestory_threads_images_from_text( $html ? $html : $md );
+			$videos = savestory_threads_first_video_urls( $html );
+		}
+	}
+
+	if ( ! $videos && $html ) {
+		if ( preg_match_all( '#https://[^\s"\'<>]+\.mp4[^\s"\'<>]*#i', savestory_threads_unescape_json_text( $html ), $vm ) ) {
+			$seen = array();
+			foreach ( $vm[0] as $raw ) {
+				$clean = savestory_threads_clean_url( $raw );
+				if ( ! $clean || ! savestory_is_allowed_media_host( $clean ) ) {
+					continue;
+				}
+				$base = strtok( $clean, '?' );
+				if ( ! $base || isset( $seen[ $base ] ) ) {
+					continue;
+				}
+				$seen[ $base ] = true;
+				$videos[]      = $clean;
+			}
+		}
+	}
+
+	if ( ! $html && ! $md ) {
+		return null;
+	}
+
+	$caption  = '';
+	$uploader = '';
+	$title    = '';
+	if ( $md && preg_match( '/^Title:\s*(.+)$/m', $md, $tm ) ) {
+		$title = trim( $tm[1] );
+		if ( preg_match( '/on Instagram:\s*"(.+)"/s', $title, $cm ) ) {
+			$caption = trim( $cm[1] );
+		}
+	}
+	if ( $md && preg_match( '/Never miss a post from ([A-Za-z0-9._]+)/i', $md, $um ) ) {
+		$uploader = $um[1];
+	}
+
+	if ( $videos ) {
+		$video = savestory_threads_best_video( $videos );
+		$thumb = ! empty( $images[0] ) ? $images[0] : '';
+		return array(
+			'success'              => true,
+			'media_type'           => 'video',
+			'shortcode'            => $shortcode,
+			'title'                => $title ? $title : ( 'Instagram Reel (' . $shortcode . ')' ),
+			'caption'              => $caption,
+			'uploader'             => $uploader,
+			'audio_title'          => $uploader ? 'Original Audio - ' . $uploader : 'Original Audio',
+			'duration'             => 0,
+			'preview_url'          => $video,
+			'thumbnail'            => $thumb,
+			'photos'               => $thumb ? array(
+				array(
+					'id'          => 'photo_1',
+					'index'       => 1,
+					'url'         => $thumb,
+					'preview_url' => $thumb,
+				),
+			) : array(),
+			'both_qualities'       => array(
+				array(
+					'id'            => 'both_hd',
+					'raw_quality'   => 'hd',
+					'name'          => 'HD Video + Audio',
+					'quality_label' => 'Original',
+					'format'        => 'MP4',
+					'resolution'    => 'Original',
+					'description'   => 'Full HD video with original synchronized sound',
+					'direct_url'    => $video,
+					'file_ext'      => 'mp4',
+				),
+			),
+			'video_only_qualities' => array(
+				array(
+					'id'            => 'video_only_hd',
+					'raw_quality'   => 'hd',
+					'name'          => 'HD Video (No Sound)',
+					'quality_label' => 'Original (Mute)',
+					'format'        => 'MP4',
+					'resolution'    => 'Original',
+					'description'   => 'Highest quality video without audio track',
+					'direct_url'    => $video,
+					'file_ext'      => 'mp4',
+				),
+			),
+			'audio_qualities'      => array(),
+			'original_url'         => $normalized_url,
+		);
+	}
+
+	if ( $images ) {
+		$photos = array();
+		foreach ( array_values( $images ) as $i => $img ) {
+			$photos[] = array(
+				'id'          => 'photo_' . ( $i + 1 ),
+				'index'       => $i + 1,
+				'url'         => $img,
+				'preview_url' => $img,
+				'width'       => 1080,
+				'height'      => 1350,
+				'description' => 'Slide ' . ( $i + 1 ) . ' - Full Resolution JPG',
+			);
+		}
+		return savestory_photo_payload( $shortcode, $normalized_url, $photos, $caption, $uploader, $title );
+	}
+
+	return null;
+}
+
+/**
+ * Collect unique photo URLs from Instagram HTML.
+ */
+function savestory_collect_html_photos( $html, $primary = '' ) {
+	$urls = array();
+	if ( $primary ) {
+		$urls[] = $primary;
+	}
+	if ( preg_match_all( '/"display_url"\s*:\s*"([^"]+)"/i', $html, $matches ) ) {
+		foreach ( $matches[1] as $url ) {
+			$urls[] = savestory_decode_meta( str_replace( '\\/', '/', $url ) );
+		}
+	}
+	if ( preg_match_all( '#https?://[^"\']+(?:fbcdn\.net|cdninstagram\.com)/[^"\']+\.(?:jpg|jpeg|png|webp)[^"\']*#i', $html, $matches ) ) {
+		foreach ( $matches[0] as $url ) {
+			$clean = savestory_decode_meta( str_replace( array( '\\/', '&amp;' ), array( '/', '&' ), $url ) );
+			if ( false !== strpos( $clean, 's150x150' ) || false !== strpos( $clean, '/rsrc.php/' ) ) {
+				continue;
+			}
+			$urls[] = $clean;
+		}
+	}
+
+	$photos = array();
+	$seen   = array();
+	foreach ( $urls as $url ) {
+		$base = strtok( $url, '?' );
+		if ( ! $base || isset( $seen[ $base ] ) ) {
+			continue;
+		}
+		$seen[ $base ] = true;
+		$index           = count( $photos ) + 1;
+		$photos[]        = array(
+			'id'          => 'photo_' . $index,
+			'index'       => $index,
+			'url'         => $url,
+			'preview_url' => $url,
+			'width'       => 1080,
+			'height'      => 1350,
+			'description' => 'Slide ' . $index . ' - Full Resolution JPG',
+		);
+	}
+	return $photos;
+}
+
+/**
+ * Return first regex capture from a list of patterns.
+ */
+function savestory_first_match( $html, $patterns ) {
+	foreach ( $patterns as $pattern ) {
+		if ( preg_match( $pattern, $html, $match ) && ! empty( $match[1] ) ) {
+			return $match[1];
+		}
+	}
+	return '';
+}
+
+/**
+ * RapidAPI extract (zip project first path).
+ */
+function savestory_extract_via_rapidapi( $url, $shortcode, $url_type ) {
+	$key = savestory_rapidapi_key();
+	if ( ! $key ) {
+		return null;
+	}
+	$host = getenv( 'RAPIDAPI_HOST' );
+	if ( ! $host ) {
+		$host = 'social-media-video-downloader.p.rapidapi.com';
+	}
+
+	$response = wp_remote_get(
+		add_query_arg( 'url', rawurlencode( $url ), 'https://' . $host . '/smvd/get/all' ),
+		array(
+			'timeout' => 20,
+			'headers' => array(
+				'x-rapidapi-key'  => $key,
+				'x-rapidapi-host' => $host,
+			),
+		)
+	);
+	if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+		return null;
+	}
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( empty( $data['links'] ) || ! is_array( $data['links'] ) ) {
+		return null;
+	}
+
+	$video = $data['links'][0]['link'] ?? '';
+	if ( ! $video ) {
+		return null;
+	}
+
+	$qualities = array();
+	foreach ( $data['links'] as $idx => $link ) {
+		if ( empty( $link['link'] ) ) {
+			continue;
+		}
+		$q = isset( $link['quality'] ) ? (string) $link['quality'] : 'hd';
+		$qualities[] = array(
+			'id'            => 'both_api_' . $idx,
+			'raw_quality'   => ( false !== stripos( $q, 'hd' ) || 0 === $idx ) ? 'hd' : 'standard',
+			'name'          => 'API Quality + Audio',
+			'quality_label' => $q,
+			'format'        => 'MP4',
+			'resolution'    => 'Original',
+			'description'   => 'Video with synchronized sound',
+			'direct_url'    => $link['link'],
+			'file_ext'      => 'mp4',
+		);
+	}
+
+	return array(
+		'success'              => true,
+		'media_type'           => 'video',
+		'shortcode'            => $shortcode,
+		'title'                => $data['title'] ?? ( $url_type . ' Media (' . $shortcode . ')' ),
+		'caption'              => $data['title'] ?? '',
+		'uploader'             => 'Creator',
+		'audio_title'          => 'Original Audio',
+		'duration'             => 15,
+		'preview_url'          => $video,
+		'thumbnail'            => $data['picture'] ?? ( $data['thumbnail'] ?? '' ),
+		'photos'               => array(),
+		'both_qualities'       => $qualities,
+		'video_only_qualities' => $qualities,
+		'audio_qualities'      => array(
+			array(
+				'id'            => 'audio_hq',
+				'raw_quality'   => 'hq',
+				'name'          => 'Original Audio (HQ)',
+				'quality_label' => '320 kbps',
+				'format'        => 'MP3',
+				'description'   => 'High fidelity MP3 audio track extracted from Reel',
+				'file_ext'      => 'mp3',
+			),
+		),
+		'original_url'         => $url,
+	);
+}
+
+/**
+ * Public profile photos (photo downloader can accept a profile URL).
+ */
+function savestory_extract_profile_photos( $username ) {
+	$username = preg_replace( '/[^A-Za-z0-9._]/', '', (string) $username );
+	if ( '' === $username ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => 'Please enter a valid public Instagram username or photo URL.',
+		);
+	}
+
+	$photos   = array();
+	$uploader = $username;
+	$caption  = '';
+	$title    = '@' . $username;
+
+	$response = savestory_http_get(
+		'https://www.instagram.com/api/v1/users/web_profile_info/?username=' . rawurlencode( $username ),
+		20,
+		array(
+			'Accept'           => 'application/json',
+			'Referer'          => 'https://www.instagram.com/' . $username . '/',
+			'X-Requested-With' => 'XMLHttpRequest',
+		)
+	);
+
+	if ( ! is_wp_error( $response ) ) {
+		$body = (string) wp_remote_retrieve_body( $response );
+		$data = json_decode( $body, true );
+		$user = is_array( $data ) ? ( $data['data']['user'] ?? null ) : null;
+		if ( is_array( $user ) ) {
+			if ( ! empty( $user['is_private'] ) ) {
+				return array(
+					'success'    => false,
+					'error_type' => 'PRIVATE_ACCOUNT_REEL',
+					'error'      => 'This Instagram account is private. Private account photos cannot be downloaded.',
+				);
+			}
+			$uploader = $user['username'] ?? $username;
+			$full     = $user['full_name'] ?? '';
+			$title    = $full ? $full . ' (@' . $uploader . ')' : '@' . $uploader;
+			$caption  = isset( $user['biography'] ) ? (string) $user['biography'] : '';
+
+			$hd = $user['profile_pic_url_hd'] ?? ( $user['profile_pic_url'] ?? '' );
+			if ( $hd ) {
+				$photos[] = array(
+					'id'          => 'photo_profile',
+					'index'       => 1,
+					'url'         => $hd,
+					'preview_url' => $hd,
+					'width'       => 1080,
+					'height'      => 1080,
+					'description' => 'Profile Picture - Full Resolution JPG',
+				);
+			}
+
+			$edges = $user['edge_owner_to_timeline_media']['edges'] ?? array();
+			foreach ( $edges as $edge ) {
+				$node = $edge['node'] ?? null;
+				if ( ! is_array( $node ) ) {
+					continue;
+				}
+				$children = $node['edge_sidecar_to_children']['edges'] ?? array();
+				if ( $children ) {
+					foreach ( $children as $child_edge ) {
+						$child = $child_edge['node'] ?? null;
+						if ( ! is_array( $child ) || ! empty( $child['is_video'] ) ) {
+							continue;
+						}
+						$img = $child['display_url'] ?? '';
+						if ( $img ) {
+							$photos[] = savestory_profile_photo_item( $img, $child, count( $photos ) + 1 );
+						}
+					}
+				} elseif ( empty( $node['is_video'] ) ) {
+					$img = $node['display_url'] ?? '';
+					if ( $img ) {
+						$photos[] = savestory_profile_photo_item( $img, $node, count( $photos ) + 1 );
+					}
+				}
+				if ( count( $photos ) >= 12 ) {
+					break;
+				}
+			}
+		}
+	}
+
+	if ( ! $photos ) {
+		$html_resp = savestory_http_get( 'https://www.instagram.com/' . $username . '/' );
+		if ( ! is_wp_error( $html_resp ) ) {
+			$html  = (string) wp_remote_retrieve_body( $html_resp );
+			$image = savestory_first_match(
+				$html,
+				array(
+					'/property="og:image"\s+content="([^"]+)"/i',
+					'/"profile_pic_url_hd"\s*:\s*"([^"]+)"/i',
+					'/"profile_pic_url"\s*:\s*"([^"]+)"/i',
+				)
+			);
+			$image = savestory_decode_meta( str_replace( '\\/', '/', $image ) );
+			$og_title = savestory_decode_meta(
+				savestory_first_match( $html, array( '/property="og:title"\s+content="([^"]*)"/is' ) )
+			);
+			$og_desc = savestory_decode_meta(
+				savestory_first_match( $html, array( '/property="og:description"\s+content="([^"]*)"/is' ) )
+			);
+			if ( $og_title ) {
+				$title = trim( preg_split( '/•/', $og_title )[0] );
+			}
+			if ( $og_desc ) {
+				$caption = $og_desc;
+			}
+			if ( $image ) {
+				$photos[] = array(
+					'id'          => 'photo_1',
+					'index'       => 1,
+					'url'         => $image,
+					'preview_url' => $image,
+					'width'       => 1080,
+					'height'      => 1080,
+					'description' => 'Profile Picture - Full Resolution JPG',
+				);
+			}
+			$photos = array_merge( $photos, savestory_collect_html_photos( $html ) );
+		}
+	}
+
+	$unique = array();
+	$seen   = array();
+	foreach ( $photos as $photo ) {
+		$base = strtok( $photo['url'], '?' );
+		if ( isset( $seen[ $base ] ) ) {
+			continue;
+		}
+		$seen[ $base ]     = true;
+		$photo['index']    = count( $unique ) + 1;
+		$photo['id']       = 'photo_' . $photo['index'];
+		$unique[]          = $photo;
+	}
+
+	if ( ! $unique ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'REEL_NOT_ACCESSIBLE',
+			'error'      => 'Unable to load photos from this public profile. Please try a direct photo post URL, or try again later.',
+		);
+	}
+
+	$payload = savestory_photo_payload(
+		$username,
+		'https://www.instagram.com/' . $username . '/',
+		array_slice( $unique, 0, 12 ),
+		$caption,
+		$uploader,
+		$title
+	);
+	if ( $payload ) {
+		$payload['audio_title'] = 'Public photos from @' . ltrim( $uploader, '@' );
+	}
+	return $payload;
+}
+
+/**
+ * Pick HD profile picture fields from an Instagram user object.
+ */
+function savestory_profile_user_picture( $user, $fallback_username ) {
+	$uploader = $user['username'] ?? $fallback_username;
+	$full     = $user['full_name'] ?? '';
+	$title    = $full ? $full . ' (@' . $uploader . ')' : '@' . $uploader;
+	$hd_info  = is_array( $user['hd_profile_pic_url_info'] ?? null ) ? $user['hd_profile_pic_url_info'] : array();
+	$versions = is_array( $user['hd_profile_pic_versions'] ?? null ) ? $user['hd_profile_pic_versions'] : array();
+	$pic      = $hd_info['url'] ?? '';
+	$width    = (int) ( $hd_info['width'] ?? 1080 );
+	$height   = (int) ( $hd_info['height'] ?? 1080 );
+	if ( ! $pic && $versions ) {
+		$best = null;
+		$best_w = 0;
+		foreach ( $versions as $version ) {
+			$w = (int) ( $version['width'] ?? 0 );
+			if ( ! empty( $version['url'] ) && $w >= $best_w ) {
+				$best   = $version;
+				$best_w = $w;
+			}
+		}
+		if ( $best ) {
+			$pic    = $best['url'];
+			$width  = (int) ( $best['width'] ?? 1080 );
+			$height = (int) ( $best['height'] ?? 1080 );
+		}
+	}
+	if ( ! $pic ) {
+		$pic = $user['profile_pic_url_hd'] ?? ( $user['profile_pic_url'] ?? '' );
+	}
+	return array(
+		'pic'      => $pic,
+		'uploader' => $uploader,
+		'title'    => $title,
+		'width'    => $width ? $width : 1080,
+		'height'   => $height ? $height : 1080,
+	);
+}
+
+/**
+ * HD profile picture only (Profile Picture Viewer).
+ * Mirrors zip extractor.py profile branch: username or profile URL → og:image / HD pic.
+ */
+function savestory_extract_profile_picture( $username ) {
+	$username = preg_replace( '/[^A-Za-z0-9._]/', '', (string) $username );
+	if ( '' === $username ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => 'Invalid input. Please enter a valid Instagram username or profile link.',
+		);
+	}
+
+	$pic      = '';
+	$uploader = $username;
+	$caption  = '';
+	$title    = '@' . $username;
+	$width    = 1080;
+	$height   = 1080;
+
+	$app_headers = array(
+		'User-Agent' => 'Instagram 192.168.2.4.117 Android (33/13; 420dpi; 1080x2400; Google; Pixel 6; oriole; oriole; en_US; 458229237)',
+		'Accept'     => '*/*',
+		'X-IG-App-ID' => '567067343352427',
+	);
+	$ig_headers = array(
+		'User-Agent'       => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+		'X-IG-App-ID'      => '936619743392459',
+		'X-ASBD-ID'        => '359341',
+		'Accept'           => 'application/json',
+		'Referer'          => 'https://www.instagram.com/' . $username . '/',
+		'Origin'           => 'https://www.instagram.com',
+		'X-Requested-With' => 'XMLHttpRequest',
+	);
+
+	$feed_urls = array(
+		'https://i.instagram.com/api/v1/feed/user/' . rawurlencode( $username ) . '/username/?count=1',
+		'https://www.instagram.com/api/v1/feed/user/' . rawurlencode( $username ) . '/username/?count=1',
+	);
+	foreach ( $feed_urls as $feed_url ) {
+		if ( $pic ) {
+			break;
+		}
+		$feed = savestory_http_get(
+			$feed_url,
+			20,
+			array_merge(
+				$app_headers,
+				array(
+					'Referer' => 'https://www.instagram.com/' . $username . '/',
+				)
+			)
+		);
+		if ( is_wp_error( $feed ) ) {
+			continue;
+		}
+		$feed_data = json_decode( (string) wp_remote_retrieve_body( $feed ), true );
+		$feed_user = is_array( $feed_data ) ? ( $feed_data['items'][0]['user'] ?? ( $feed_data['user'] ?? null ) ) : null;
+		if ( ! is_array( $feed_user ) ) {
+			continue;
+		}
+		if ( ! empty( $feed_user['is_private'] ) ) {
+			return array(
+				'success'    => false,
+				'error_type' => 'PRIVATE_ACCOUNT_REEL',
+				'error'      => 'This Instagram account is private. Private profile pictures cannot be viewed here.',
+			);
+		}
+		$picked = savestory_profile_user_picture( $feed_user, $username );
+		if ( $picked['pic'] ) {
+			$pic      = $picked['pic'];
+			$uploader = $picked['uploader'];
+			$title    = $picked['title'];
+			$width    = $picked['width'] ? $picked['width'] : 150;
+			$height   = $picked['height'] ? $picked['height'] : 150;
+			if ( false !== strpos( $pic, 's150x150' ) ) {
+				$width  = 150;
+				$height = 150;
+			}
+		}
+	}
+
+	$api_urls = array(
+		'https://www.instagram.com/api/v1/users/web_profile_info/?username=' . rawurlencode( $username ),
+		'https://i.instagram.com/api/v1/users/web_profile_info/?username=' . rawurlencode( $username ),
+	);
+
+	foreach ( $api_urls as $api_url ) {
+		if ( $pic ) {
+			break;
+		}
+		$response = savestory_http_get(
+			$api_url,
+			20,
+			array_merge(
+				$ig_headers,
+				array(
+					'Referer' => 'https://www.instagram.com/' . $username . '/',
+				)
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			continue;
+		}
+		$data = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		$user = is_array( $data ) ? ( $data['data']['user'] ?? null ) : null;
+		if ( ! is_array( $user ) ) {
+			continue;
+		}
+		if ( ! empty( $user['is_private'] ) ) {
+			return array(
+				'success'    => false,
+				'error_type' => 'PRIVATE_ACCOUNT_REEL',
+				'error'      => 'This Instagram account is private. Private profile pictures cannot be viewed here.',
+			);
+		}
+		$uploader = $user['username'] ?? $username;
+		$full     = $user['full_name'] ?? '';
+		$title    = $full ? $full . ' (@' . $uploader . ')' : '@' . $uploader;
+		$caption  = isset( $user['biography'] ) ? (string) $user['biography'] : '';
+		$picked   = savestory_profile_user_picture( $user, $username );
+		if ( $picked['pic'] ) {
+			$pic      = $picked['pic'];
+			$uploader = $picked['uploader'];
+			$title    = $picked['title'];
+			$width    = $picked['width'];
+			$height   = $picked['height'];
+			break;
+		}
+	}
+
+	if ( ! $pic ) {
+		$html_resp = savestory_http_get( 'https://www.instagram.com/' . $username . '/' );
+		if ( ! is_wp_error( $html_resp ) ) {
+			$html = (string) wp_remote_retrieve_body( $html_resp );
+			$pic  = savestory_decode_meta(
+				str_replace(
+					'\\/',
+					'/',
+					savestory_first_match(
+						$html,
+						array(
+							'/property="og:image"\s+content="([^"]+)"/i',
+							'/"profile_pic_url_hd"\s*:\s*"([^"]+)"/i',
+							'/"profile_pic_url"\s*:\s*"([^"]+)"/i',
+						)
+					)
+				)
+			);
+			$og_title = savestory_decode_meta(
+				savestory_first_match( $html, array( '/property="og:title"\s+content="([^"]*)"/is' ) )
+			);
+			$og_desc = savestory_decode_meta(
+				savestory_first_match( $html, array( '/property="og:description"\s+content="([^"]*)"/is' ) )
+			);
+			if ( $og_title ) {
+				$title = trim( preg_split( '/•/', $og_title )[0] );
+			}
+			if ( $og_desc ) {
+				$caption = $og_desc;
+			}
+		}
+	}
+
+	if ( ! $pic ) {
+		$bin = savestory_ytdlp_bin();
+		if ( $bin ) {
+			$result = savestory_run_cmd(
+				escapeshellarg( $bin ) . ' -J --ignore-no-formats-error --no-warnings --playlist-end 1 --no-check-certificates --socket-timeout 20' . savestory_instagram_ytdlp_proxy_arg() . ' ' . escapeshellarg( 'https://www.instagram.com/' . $username . '/' ),
+				40
+			);
+			$decoded = json_decode( trim( $result['stdout'] ), true );
+			if ( is_array( $decoded ) ) {
+				$entry = $decoded;
+				if ( ! empty( $decoded['entries'][0] ) && is_array( $decoded['entries'][0] ) ) {
+					$entry = $decoded['entries'][0];
+				}
+				if ( ! empty( $entry['uploader'] ) ) {
+					$uploader = $entry['uploader'];
+				} elseif ( ! empty( $decoded['uploader'] ) ) {
+					$uploader = $decoded['uploader'];
+				}
+				if ( ! empty( $entry['channel'] ) && ! $uploader ) {
+					$uploader = $entry['channel'];
+				}
+				$thumbs = array();
+				if ( ! empty( $decoded['thumbnails'] ) && is_array( $decoded['thumbnails'] ) ) {
+					$thumbs = $decoded['thumbnails'];
+				} elseif ( ! empty( $entry['thumbnails'] ) && is_array( $entry['thumbnails'] ) ) {
+					$thumbs = $entry['thumbnails'];
+				}
+				$best = '';
+				$best_w = 0;
+				foreach ( $thumbs as $thumb ) {
+					$url = $thumb['url'] ?? '';
+					$w   = (int) ( $thumb['width'] ?? 0 );
+					if ( $url && $w >= $best_w ) {
+						$best   = $url;
+						$best_w = $w;
+					}
+				}
+				if ( ! $best && ! empty( $decoded['thumbnail'] ) ) {
+					$best = $decoded['thumbnail'];
+				}
+				if ( ! $best && ! empty( $entry['thumbnail'] ) ) {
+					$best = $entry['thumbnail'];
+				}
+				if ( $best ) {
+					$pic = $best;
+				}
+			}
+		}
+	}
+
+	if ( ! $pic ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'REEL_NOT_ACCESSIBLE',
+			'error'      => 'Unable to load this profile picture. Please check the username and try again.',
+		);
+	}
+
+	$photos = array(
+		array(
+			'id'          => 'photo_1',
+			'index'       => 1,
+			'url'         => $pic,
+			'preview_url' => $pic,
+			'width'       => $width,
+			'height'      => $height,
+			'description' => 'Profile Picture - Full Resolution JPG',
+		),
+	);
+
+	$payload = savestory_photo_payload(
+		$username,
+		'https://www.instagram.com/' . $username . '/',
+		$photos,
+		$caption,
+		$uploader,
+		$title
+	);
+	if ( $payload ) {
+		$payload['audio_title'] = 'HD profile picture';
+	}
+	return $payload;
+}
+
+/**
+ * One photo row from a profile media node.
+ */
+function savestory_profile_photo_item( $url, $node, $index ) {
+	$dims = $node['dimensions'] ?? array();
+	return array(
+		'id'          => 'photo_' . $index,
+		'index'       => $index,
+		'url'         => $url,
+		'preview_url' => $url,
+		'width'       => (int) ( $dims['width'] ?? 1080 ),
+		'height'      => (int) ( $dims['height'] ?? 1350 ),
+		'description' => 'Slide ' . $index . ' - Full Resolution JPG',
+	);
+}
+
+/**
+ * Fetch a public page through r.jina.ai (bypasses Threads login wall).
+ */
+function savestory_jina_get( $url, $as_html = false ) {
+	$headers = array(
+		'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+		'Accept'     => '*/*',
+	);
+	if ( $as_html ) {
+		$headers['X-Return-Format'] = 'html';
+	}
+	$args_list = array(
+		array(
+			'timeout'     => 22,
+			'redirection' => 5,
+			'headers'     => $headers,
+			'sslverify'   => true,
+		),
+		array(
+			'timeout'     => 22,
+			'redirection' => 5,
+			'headers'     => $headers,
+			'sslverify'   => false,
+		),
+	);
+	foreach ( $args_list as $args ) {
+		$response = wp_remote_get( 'https://r.jina.ai/' . $url, $args );
+		if ( is_wp_error( $response ) ) {
+			continue;
+		}
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = (string) wp_remote_retrieve_body( $response );
+		if ( $code >= 200 && $code < 400 && $body ) {
+			return $body;
+		}
+	}
+	return '';
+}
+
+/**
+ * Decode JSON-style escapes in scraped Threads HTML.
+ */
+function savestory_threads_unescape_json_text( $text ) {
+	$text = str_replace( array( '\\/', '&amp;' ), array( '/', '&' ), (string) $text );
+	$text = preg_replace_callback(
+		'/\\\\u([0-9a-fA-F]{4})/',
+		function ( $m ) {
+			$char = mb_convert_encoding( pack( 'H*', $m[1] ), 'UTF-8', 'UCS-2BE' );
+			return ( false === $char || '' === $char ) ? '' : $char;
+		},
+		$text
+	);
+	return $text;
+}
+
+/**
+ * Decode escaped Threads CDN URLs from JSON / HTML.
+ */
+function savestory_threads_clean_url( $url ) {
+	$url = savestory_threads_unescape_json_text( $url );
+	if ( preg_match( '/\\\\u[0-9a-fA-F]{4}/', $url ) ) {
+		$decoded = json_decode( '"' . $url . '"' );
+		if ( is_string( $decoded ) && $decoded ) {
+			$url = $decoded;
+		}
+	}
+	return savestory_decode_meta( $url );
+}
+
+/**
+ * Whether a CDN image is a profile thumb / static asset, not post media.
+ */
+function savestory_threads_is_junk_image( $url ) {
+	if ( ! $url ) {
+		return true;
+	}
+	if ( false !== strpos( $url, '/rsrc.php/' ) ) {
+		return true;
+	}
+	if ( preg_match( '/t51\.2885-19|s150x150|s206x206|profile_pic|profile.?picture/i', $url ) ) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * MP4s from the first video_versions block of the target post (ignore related threads).
+ */
+function savestory_threads_first_video_urls( $html ) {
+	if ( ! preg_match( '/"video_versions":(\[.*?\]|null)/s', (string) $html, $match ) ) {
+		return array();
+	}
+	if ( 'null' === $match[1] ) {
+		return array();
+	}
+
+	$decoded = json_decode( $match[1], true );
+	if ( ! is_array( $decoded ) ) {
+		$decoded = json_decode( savestory_threads_unescape_json_text( $match[1] ), true );
+	}
+
+	$urls = array();
+	$seen = array();
+	if ( is_array( $decoded ) ) {
+		foreach ( $decoded as $item ) {
+			$raw = is_array( $item ) && ! empty( $item['url'] ) ? $item['url'] : '';
+			if ( ! $raw ) {
+				continue;
+			}
+			$clean = savestory_threads_clean_url( $raw );
+			if ( ! $clean || ! savestory_is_allowed_media_host( $clean ) || ! preg_match( '/\.mp4(\?|$)/i', $clean ) ) {
+				continue;
+			}
+			$base = strtok( $clean, '?' );
+			if ( ! $base || isset( $seen[ $base ] ) ) {
+				continue;
+			}
+			$seen[ $base ] = true;
+			$urls[]        = $clean;
+		}
+	}
+
+	if ( $urls ) {
+		return $urls;
+	}
+
+	$block = savestory_threads_unescape_json_text( $match[1] );
+	if ( preg_match_all( '#https://[^\s"\'<>]+\.mp4[^\s"\'<>]*#i', $block, $found ) ) {
+		foreach ( $found[0] as $raw ) {
+			$clean = savestory_threads_clean_url( $raw );
+			if ( ! $clean || ! savestory_is_allowed_media_host( $clean ) ) {
+				continue;
+			}
+			$base = strtok( $clean, '?' );
+			if ( ! $base || isset( $seen[ $base ] ) ) {
+				continue;
+			}
+			$seen[ $base ] = true;
+			$urls[]        = $clean;
+		}
+	}
+	return $urls;
+}
+
+/**
+ * Prefer a progressive playable MP4 (type 101 / t16) over DASH fragments.
+ */
+function savestory_threads_best_video( $urls ) {
+	$pool = array();
+	foreach ( $urls as $url ) {
+		if ( preg_match( '/[?&]oh=/', $url ) ) {
+			$pool[] = $url;
+		}
+	}
+	if ( ! $pool ) {
+		$pool = $urls;
+	}
+	foreach ( $pool as $url ) {
+		if ( preg_match( '#/t16/|/m84/#i', $url ) ) {
+			return $url;
+		}
+	}
+	return $pool[0];
+}
+
+/**
+ * Post photos from Jina markdown/HTML, stopping at related threads.
+ */
+function savestory_threads_images_from_text( $text ) {
+	$text = (string) $text;
+	if ( preg_match( '/Related threads/i', $text, $m, PREG_OFFSET_CAPTURE ) ) {
+		$text = substr( $text, 0, $m[0][1] );
+	}
+
+	$found = array();
+	if ( preg_match_all( '#https://[^\s\)"\']+\.(?:jpg|jpeg|webp)[^\s\)"\']*#i', $text, $matches ) ) {
+		$found = $matches[0];
+	}
+
+	$images = array();
+	$seen   = array();
+	foreach ( $found as $raw ) {
+		$clean = savestory_threads_clean_url( $raw );
+		if ( savestory_threads_is_junk_image( $clean ) || ! savestory_is_allowed_media_host( $clean ) ) {
+			continue;
+		}
+		$base = strtok( $clean, '?' );
+		if ( ! $base || isset( $seen[ $base ] ) ) {
+			continue;
+		}
+		$seen[ $base ] = true;
+		$images[]      = $clean;
+	}
+
+	$carousel = array();
+	foreach ( $images as $img ) {
+		if ( false !== strpos( $img, 't51.82787-15' ) ) {
+			$carousel[] = $img;
+		}
+	}
+	if ( $carousel ) {
+		return $carousel;
+	}
+
+	$photos = array();
+	foreach ( $images as $img ) {
+		if ( preg_match( '/t15\.|video_default_cover_frame|efg=.*video/i', $img ) ) {
+			continue;
+		}
+		$photos[] = $img;
+	}
+	return $photos;
+}
+
+/**
+ * Cover frame for a Threads video (poster only, not a downloadable photo).
+ */
+function savestory_threads_video_thumb( $text, $fallback = '' ) {
+	$text = (string) $text;
+	if ( preg_match( '/Related threads/i', $text, $m, PREG_OFFSET_CAPTURE ) ) {
+		$text = substr( $text, 0, $m[0][1] );
+	}
+	if ( preg_match( '#https://[^\s\)"\']+(?:t15\.|video_default_cover_frame)[^\s\)"\']+\.(?:jpg|jpeg|webp)[^\s\)"\']*#i', $text, $mm ) ) {
+		$clean = savestory_threads_clean_url( $mm[0] );
+		if ( $clean && savestory_is_allowed_media_host( $clean ) ) {
+			return $clean;
+		}
+	}
+	return $fallback;
+}
+
+/**
+ * Cardyb unfurl for canonical Threads URL / caption.
+ */
+function savestory_threads_unfurl_meta( $normalized_url, $shortcode ) {
+	$try_urls = array(
+		'https://www.threads.com/share/' . $shortcode . '/',
+		$normalized_url,
+		'https://www.threads.net/t/' . $shortcode,
+		'https://www.threads.com/t/' . $shortcode,
+	);
+	foreach ( $try_urls as $try ) {
+		$response = wp_remote_get(
+			'https://cardyb.bsky.app/v1/extract?url=' . rawurlencode( $try ),
+			array(
+				'timeout' => 20,
+				'headers' => array(
+					'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+					'Accept'     => 'application/json',
+				),
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			continue;
+		}
+		$decoded = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		if ( is_array( $decoded ) && empty( $decoded['error'] ) && ( ! empty( $decoded['image'] ) || ! empty( $decoded['url'] ) ) ) {
+			return $decoded;
+		}
+	}
+	return null;
+}
+
+/**
+ * Video result payload for a Threads post.
+ */
+function savestory_threads_video_payload( $shortcode, $normalized_url, $video_url, $thumb, $caption, $uploader ) {
+	$uploader = $uploader ? $uploader : 'threads_user';
+	return array(
+		'success'              => true,
+		'media_type'           => 'video',
+		'shortcode'            => $shortcode,
+		'title'                => 'threads_user' !== $uploader ? 'Threads Post by @' . $uploader : 'Threads Video (' . $shortcode . ')',
+		'caption'              => $caption,
+		'uploader'             => $uploader,
+		'audio_title'          => 'threads_user' !== $uploader ? 'Original Audio - ' . $uploader : 'Threads Audio',
+		'duration'             => 0,
+		'preview_url'          => $video_url,
+		'thumbnail'            => $thumb,
+		'photos'               => array(),
+		'both_qualities'       => array(
+			array(
+				'id'            => 'both_hd',
+				'raw_quality'   => 'hd',
+				'name'          => 'HD Video + Audio',
+				'quality_label' => 'Original',
+				'format'        => 'MP4',
+				'resolution'    => 'Original',
+				'description'   => 'Full Threads video with original sound',
+				'direct_url'    => $video_url,
+				'file_ext'      => 'mp4',
+			),
+		),
+		'video_only_qualities' => array(
+			array(
+				'id'            => 'video_only_hd',
+				'raw_quality'   => 'hd',
+				'name'          => 'HD Video (No Sound)',
+				'quality_label' => 'Original (Mute)',
+				'format'        => 'MP4',
+				'resolution'    => 'Original',
+				'description'   => 'Threads video without audio track',
+				'direct_url'    => $video_url,
+				'file_ext'      => 'mp4',
+			),
+		),
+		'audio_qualities'      => array(),
+		'original_url'         => $normalized_url,
+	);
+}
+
+/**
+ * Photo / album payload for a Threads post.
+ */
+function savestory_threads_photo_payload( $shortcode, $normalized_url, $images, $caption, $uploader ) {
+	$photos = array();
+	foreach ( array_values( $images ) as $i => $img ) {
+		$photos[] = array(
+			'id'          => 'photo_' . ( $i + 1 ),
+			'index'       => $i + 1,
+			'url'         => $img,
+			'preview_url' => $img,
+			'width'       => 1080,
+			'height'      => 1350,
+			'description' => 'Threads Photo ' . ( $i + 1 ) . ' - Full Resolution JPG',
+		);
+	}
+	$uploader = $uploader ? $uploader : 'threads_user';
+	$title    = 'threads_user' !== $uploader ? 'Threads Photo by @' . $uploader : 'Threads Photo';
+	if ( count( $photos ) > 1 ) {
+		$title .= ' (' . count( $photos ) . ' Photos)';
+	}
+	$payload = savestory_photo_payload( $shortcode, $normalized_url, $photos, $caption, $uploader, $title );
+	if ( $payload ) {
+		$payload['audio_title'] = 'threads_user' !== $uploader ? 'Photo by @' . $uploader : 'Threads Photo';
+	}
+	return $payload;
+}
+
+/**
+ * Threads post extract. Uses Jina reader so video posts return MP4, albums return every image.
+ */
+function savestory_extract_threads_info( $normalized_url, $shortcode ) {
+	$meta       = savestory_threads_unfurl_meta( $normalized_url, $shortcode );
+	$canonical  = $normalized_url;
+	$caption    = '';
+	$title      = '';
+	$uploader   = '';
+	$og_image   = '';
+	$real_code  = $shortcode;
+
+	if ( is_array( $meta ) ) {
+		if ( ! empty( $meta['url'] ) ) {
+			$canonical = (string) $meta['url'];
+		}
+		$caption = isset( $meta['description'] ) ? (string) $meta['description'] : '';
+		$title   = isset( $meta['title'] ) ? (string) $meta['title'] : '';
+		if ( ! empty( $meta['image'] ) ) {
+			$og_image = (string) $meta['image'];
+			if ( preg_match( '#[?&]url=([^&]+)#', $og_image, $im ) ) {
+				$og_image = savestory_decode_meta( rawurldecode( $im[1] ) );
+			}
+			$og_image = savestory_threads_clean_url( $og_image );
+		}
+	}
+
+	if ( $title && preg_match( '/\(@([A-Za-z0-9_.-]+)\)/', $title, $um ) ) {
+		$uploader = $um[1];
+	} elseif ( preg_match( '#threads\.(?:net|com)/@([A-Za-z0-9_.-]+)#i', $canonical, $um ) ) {
+		$uploader = $um[1];
+	}
+	if ( preg_match( '#/(?:post|t)/([A-Za-z0-9_-]+)#i', $canonical, $cm ) ) {
+		$real_code = $cm[1];
+	}
+
+	$try_pages = array_unique(
+		array_filter(
+			array(
+				$canonical,
+				$uploader ? 'https://www.threads.com/@' . $uploader . '/post/' . $real_code : '',
+				'https://www.threads.com/t/' . $real_code,
+				'https://www.threads.net/t/' . $real_code,
+				$normalized_url,
+			)
+		)
+	);
+
+	$jina_html = '';
+	$jina_md   = '';
+	foreach ( $try_pages as $page ) {
+		if ( ! preg_match( '#^https://#i', $page ) ) {
+			continue;
+		}
+		$html = savestory_jina_get( $page, true );
+		$md   = savestory_jina_get( $page, false );
+		if ( $html || $md ) {
+			$jina_html = $html;
+			$jina_md   = $md;
+			if ( savestory_threads_first_video_urls( $html ) || savestory_threads_images_from_text( $md ? $md : $html ) ) {
+				break;
+			}
+		}
+	}
+
+	$videos = savestory_threads_first_video_urls( $jina_html );
+	$images = savestory_threads_images_from_text( $jina_md ? $jina_md : $jina_html );
+	if ( ! $caption && $jina_md && preg_match( '/Markdown Content:\s*(.*)$/s', $jina_md, $capm ) ) {
+		$block = $capm[1];
+		if ( preg_match( '/Related threads/i', $block, $rm, PREG_OFFSET_CAPTURE ) ) {
+			$block = substr( $block, 0, $rm[0][1] );
+		}
+		$block = preg_replace( '/!\[[^\]]*\]\([^)]+\)/', '', $block );
+		$block = preg_replace( '/\[[^\]]*\]\([^)]+\)/', '', $block );
+		$block = trim( preg_replace( '/\s+/', "\n", strip_tags( $block ) ) );
+		if ( $block ) {
+			$caption = $block;
+		}
+	}
+
+	if ( $videos ) {
+		$video = savestory_threads_best_video( $videos );
+		$thumb = savestory_threads_video_thumb( $jina_md . "\n" . $jina_html, $og_image );
+		return savestory_threads_video_payload( $real_code, $normalized_url, $video, $thumb, $caption, $uploader );
+	}
+
+	if ( $images ) {
+		return savestory_threads_photo_payload( $real_code, $normalized_url, $images, $caption, $uploader );
+	}
+
+	$fallback = savestory_extract_threads_via_html_scrape( $normalized_url, $real_code, $caption, $uploader );
+	if ( is_array( $fallback ) && ! empty( $fallback['success'] ) ) {
+		return $fallback;
+	}
+
+	if ( $og_image && savestory_is_allowed_media_host( $og_image ) && ! savestory_threads_is_junk_image( $og_image ) ) {
+		if ( preg_match( '/\.mp4(\?|$)/i', $og_image ) ) {
+			return savestory_threads_video_payload( $real_code, $normalized_url, $og_image, $og_image, $caption, $uploader );
+		}
+		return savestory_threads_photo_payload( $real_code, $normalized_url, array( $og_image ), $caption, $uploader );
+	}
+
+	return array(
+		'success'    => false,
+		'error_type' => 'REEL_NOT_ACCESSIBLE',
+		'error'      => 'Unable to fetch this Threads post. Please make sure the post is public and the URL is correct.',
+	);
+}
+
+/**
+ * Direct Threads HTML scrape (often a login wall; last-ditch fallback).
+ */
+function savestory_extract_threads_via_html_scrape( $normalized_url, $shortcode, $caption = '', $uploader = '' ) {
+	$pages = array(
+		$normalized_url,
+		'https://www.threads.com/t/' . $shortcode,
+		'https://www.threads.net/t/' . $shortcode . '/',
+		'https://www.threads.com/share/' . $shortcode . '/',
+	);
+
+	$html      = '';
+	$final_url = $normalized_url;
+	foreach ( $pages as $page ) {
+		$response = savestory_http_get( $page, 20 );
+		if ( is_wp_error( $response ) ) {
+			continue;
+		}
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = (string) wp_remote_retrieve_body( $response );
+		if ( $code >= 200 && $code < 400 && $body ) {
+			$html      = $body;
+			$final_url = $page;
+			if ( preg_match( '/og:video|og:image|video_versions|\.mp4/i', $html ) ) {
+				break;
+			}
+		}
+	}
+	if ( ! $html ) {
+		return null;
+	}
+
+	$videos = savestory_threads_first_video_urls( $html );
+	if ( ! $videos && preg_match_all( '/property="og:video(?::secure_url)?"\s+content="([^"]+)"/i', $html, $vm ) ) {
+		foreach ( $vm[1] as $vid ) {
+			$clean = savestory_threads_clean_url( $vid );
+			if ( $clean && savestory_is_allowed_media_host( $clean ) ) {
+				$videos[] = $clean;
+			}
+		}
+	}
+
+	$images = savestory_threads_images_from_text( $html );
+	if ( ! $images && preg_match_all( '/property="og:image"\s+content="([^"]+)"/i', $html, $im ) ) {
+		foreach ( $im[1] as $img ) {
+			$clean = savestory_threads_clean_url( $img );
+			if ( $clean && ! savestory_threads_is_junk_image( $clean ) && savestory_is_allowed_media_host( $clean ) ) {
+				$images[] = $clean;
+			}
+		}
+	}
+
+	if ( ! $caption ) {
+		$caption = savestory_decode_meta(
+			savestory_first_match(
+				$html,
+				array(
+					'/property="og:description"\s+content="([^"]*)"/is',
+					'/name="description"\s+content="([^"]*)"/is',
+				)
+			)
+		);
+	}
+	if ( ! $uploader ) {
+		$title = savestory_decode_meta(
+			savestory_first_match( $html, array( '/property="og:title"\s+content="([^"]*)"/is' ) )
+		);
+		if ( $title && preg_match( '/\(@([A-Za-z0-9_.-]+)\)/', $title, $um ) ) {
+			$uploader = $um[1];
+		} elseif ( preg_match( '#threads\.(?:net|com)/@([A-Za-z0-9_.-]+)#i', $final_url, $um ) ) {
+			$uploader = $um[1];
+		}
+	}
+
+	if ( $videos ) {
+		$video = savestory_threads_best_video( $videos );
+		$thumb = savestory_threads_video_thumb( $html, ! empty( $images[0] ) ? $images[0] : '' );
+		return savestory_threads_video_payload( $shortcode, $normalized_url, $video, $thumb, $caption, $uploader );
+	}
+	if ( $images ) {
+		return savestory_threads_photo_payload( $shortcode, $normalized_url, $images, $caption, $uploader );
+	}
+	return null;
+}
+
+/**
+ * Kept for callers; full extract now lives in savestory_extract_threads_info().
+ */
+function savestory_extract_threads_via_unfurl( $normalized_url, $shortcode ) {
+	return savestory_extract_threads_info( $normalized_url, $shortcode );
+}
+
+/**
+ * Main extract orchestrator.
+ */
+function savestory_extract_reel_info( $url, $tool = '' ) {
+	if ( function_exists( 'set_time_limit' ) ) {
+		@set_time_limit( 120 );
+	}
+	list( $normalized, $result, $type ) = savestory_normalize_instagram_url( $url );
+	if ( ! $normalized ) {
+		$error = $result;
+		if ( 'profile' === $tool ) {
+			$error = 'Invalid input. Please enter a valid Instagram username or profile link.';
+		} elseif ( 'threads' === $tool ) {
+			$error = 'Please enter a valid Threads post URL.';
+		} elseif ( 'photo' === $tool ) {
+			$error = 'Please enter a valid Instagram photo URL.';
+		} else {
+			$error = 'Please enter a valid Instagram Reel URL';
+		}
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => $error,
+		);
+	}
+
+	if ( 'profile' === $tool && 'profile' !== $type ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => 'Invalid input. Please enter a valid Instagram username or profile link.',
+		);
+	}
+
+	if ( 'threads' === $tool && 'threads' !== $type ) {
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => 'Please enter a valid Threads post URL.',
+		);
+	}
+
+	if ( 'threads' === $type ) {
+		$threads = savestory_extract_threads_info( $normalized, $result );
+		if ( is_array( $threads ) && ! empty( $threads['success'] ) ) {
+			return savestory_attach_proxy_urls( $threads );
+		}
+		return is_array( $threads ) ? $threads : array(
+			'success'    => false,
+			'error_type' => 'REEL_NOT_ACCESSIBLE',
+			'error'      => 'Unable to fetch this Threads post. Please make sure the post is public and the URL is correct.',
+		);
+	}
+
+	if ( 'profile' === $type ) {
+		if ( 'profile' === $tool ) {
+			$picture = savestory_extract_profile_picture( $result );
+			if ( is_array( $picture ) && ! empty( $picture['success'] ) ) {
+				return savestory_attach_proxy_urls( $picture );
+			}
+			if ( is_array( $picture ) ) {
+				return $picture;
+			}
+		}
+		if ( 'photo' === $tool ) {
+			$profile = savestory_extract_profile_photos( $result );
+			if ( is_array( $profile ) && ! empty( $profile['success'] ) ) {
+				return savestory_attach_proxy_urls( $profile );
+			}
+			if ( is_array( $profile ) ) {
+				return $profile;
+			}
+		}
+		return array(
+			'success'    => false,
+			'error_type' => 'INVALID_URL',
+			'error'      => 'Please paste a public Instagram photo post URL, or a public profile URL on the Photo Downloader.',
+		);
+	}
+
+	$rapid = savestory_extract_via_rapidapi( $url, $result, $type );
+	if ( is_array( $rapid ) && ! empty( $rapid['success'] ) ) {
+		if ( function_exists( 'savestory_instagram_debug_enabled' ) && savestory_instagram_debug_enabled() ) {
+			error_log( 'savestory_ig PATH ts=' . gmdate( 'c' ) . ' backend=rapidapi shortcode=' . $result );
+		}
+		return savestory_attach_proxy_urls( $rapid );
+	}
+
+	// Jina first: Hostinger's IP is blocked by Instagram; r.jina.ai is not.
+	$jina = savestory_extract_via_jina_instagram( $normalized, $result );
+	if ( is_array( $jina ) && ! empty( $jina['success'] ) ) {
+		if ( function_exists( 'savestory_instagram_debug_enabled' ) && savestory_instagram_debug_enabled() ) {
+			error_log( 'savestory_ig PATH ts=' . gmdate( 'c' ) . ' backend=jina shortcode=' . $result );
+		}
+		return savestory_attach_proxy_urls( $jina );
+	}
+
+	$ytdlp = savestory_extract_via_ytdlp( $normalized, $result );
+	if ( is_array( $ytdlp ) && ! empty( $ytdlp['success'] ) ) {
+		if ( function_exists( 'savestory_instagram_debug_enabled' ) && savestory_instagram_debug_enabled() ) {
+			error_log( 'savestory_ig PATH ts=' . gmdate( 'c' ) . ' backend=ytdlp shortcode=' . $result );
+		}
+		return savestory_attach_proxy_urls( $ytdlp );
+	}
+	$ytdlp_error = ( is_array( $ytdlp ) && empty( $ytdlp['success'] ) ) ? $ytdlp : null;
+	if ( $ytdlp_error && 'PRIVATE_ACCOUNT_REEL' === ( $ytdlp_error['error_type'] ?? '' ) ) {
+		return $ytdlp_error;
+	}
+
+	$html = savestory_extract_via_html( $normalized, $result );
+	if ( is_array( $html ) && ! empty( $html['success'] ) ) {
+		return savestory_attach_proxy_urls( $html );
+	}
+
+	if ( is_array( $html ) && empty( $html['success'] ) ) {
+		return $html;
+	}
+
+	if ( $ytdlp_error ) {
+		return $ytdlp_error;
+	}
+
+	$last_kind = function_exists( 'savestory_instagram_last_error_type' ) ? savestory_instagram_last_error_type() : 'UNKNOWN';
+	if ( in_array( $last_kind, array( 'RATE_LIMITED', 'NETWORK', 'PRIVATE_ACCOUNT_REEL', 'MEDIA_NOT_FOUND', 'INVALID_URL' ), true ) ) {
+		return savestory_instagram_error_payload( $last_kind, $tool );
+	}
+
+	$ruling = savestory_instagram_ruling( $result );
+	if ( 'not_found' === $ruling ) {
+		return savestory_instagram_error_payload( 'MEDIA_NOT_FOUND', $tool );
+	}
+
+	return savestory_instagram_error_payload( 'UNKNOWN', $tool );
+}
+
+/**
+ * User-facing message when the post cannot be found.
+ */
+function savestory_extract_not_found_message( $tool ) {
+	if ( 'photo' === $tool ) {
+		return 'This Instagram photo could not be found. Please check the link and make sure the post is public.';
+	}
+	if ( 'mp3' === $tool ) {
+		return 'This Instagram video could not be found. Please check the link and make sure the post is public.';
+	}
+	return 'This Instagram Reel could not be found. Please check the link and make sure the post is public.';
+}
+
+/**
+ * User-facing message when extract backends all fail.
+ */
+function savestory_extract_unavailable_message( $tool ) {
+	if ( 'photo' === $tool ) {
+		return 'Unable to retrieve this photo. The post may be private, removed, or temporarily unavailable.';
+	}
+	if ( 'mp3' === $tool ) {
+		return 'Unable to retrieve this video for MP3 conversion. The post may be private, removed, or Instagram may be blocking this server.';
+	}
+	if ( 'video' === $tool ) {
+		return 'Unable to retrieve this video. The post may be private, removed, or Instagram may be blocking this server.';
+	}
+	return 'Unable to process this Reel. The post may be private, removed, or Instagram may be blocking this server. Please try again.';
+}
+
+/**
+ * Build an admin-ajax URL with safely encoded query values.
+ */
+function savestory_build_ajax_url( $args ) {
+	$pairs = array();
+	foreach ( $args as $key => $value ) {
+		if ( null === $value || '' === $value ) {
+			continue;
+		}
+		$pairs[] = rawurlencode( (string) $key ) . '=' . rawurlencode( (string) $value );
+	}
+	return admin_url( 'admin-ajax.php' ) . '?' . implode( '&', $pairs );
+}
+
+/**
+ * Store a CDN URL behind a short token so proxy/download GET URLs stay small.
+ */
+function savestory_media_token_store( $url ) {
+	$url = savestory_sanitize_media_url( $url );
+	if ( ! $url ) {
+		return '';
+	}
+	$token = wp_generate_password( 20, false, false );
+	set_transient( 'ss_media_' . $token, $url, 30 * MINUTE_IN_SECONDS );
+	return $token;
+}
+
+/**
+ * Resolve a stored media token.
+ */
+function savestory_media_token_get( $token ) {
+	$token = preg_replace( '/[^A-Za-z0-9]/', '', (string) $token );
+	if ( ! $token ) {
+		return '';
+	}
+	$url = get_transient( 'ss_media_' . $token );
+	return is_string( $url ) ? savestory_sanitize_media_url( $url ) : '';
+}
+
+/**
+ * Wrap preview / download URLs with this site's proxy.
+ */
+function savestory_attach_proxy_urls( $data ) {
+	$nonce = wp_create_nonce( 'savestory_reel' );
+
+	if ( ! empty( $data['preview_url'] ) ) {
+		$mid = savestory_media_token_store( $data['preview_url'] );
+		$data['preview_stream'] = savestory_build_ajax_url(
+			array(
+				'action' => 'savestory_proxy',
+				'nonce'  => $nonce,
+				'mid'    => $mid,
+			)
+		);
+	}
+
+	if ( ! empty( $data['thumbnail'] ) ) {
+		$tid = savestory_media_token_store( $data['thumbnail'] );
+		$data['thumbnail'] = savestory_build_ajax_url(
+			array(
+				'action' => 'savestory_proxy',
+				'nonce'  => $nonce,
+				'mid'    => $tid,
+			)
+		);
+	}
+
+	if ( ! empty( $data['photos'] ) && is_array( $data['photos'] ) ) {
+		foreach ( $data['photos'] as $i => $photo ) {
+			$raw = $photo['url'] ?? ( $photo['preview_url'] ?? '' );
+			if ( ! $raw ) {
+				continue;
+			}
+			$index        = isset( $photo['index'] ) ? (int) $photo['index'] : ( $i + 1 );
+			$is_threads   = ! empty( $data['original_url'] ) && preg_match( '#threads\.(?:net|com)#i', (string) $data['original_url'] );
+			$photo_prefix = $is_threads ? 'threads_photo_' : 'instagram_photo_';
+			$pid          = savestory_media_token_store( $raw );
+			$data['photos'][ $i ]['proxy_url']    = savestory_build_ajax_url(
+				array(
+					'action' => 'savestory_proxy',
+					'nonce'  => $nonce,
+					'mid'    => $pid,
+				)
+			);
+			$data['photos'][ $i ]['download_url'] = savestory_build_ajax_url(
+				array(
+					'action'   => 'savestory_proxy',
+					'nonce'    => $nonce,
+					'mid'      => $pid,
+					'filename' => $photo_prefix . sanitize_file_name( $data['shortcode'] ?? 'post' ) . '_' . $index . '.jpg',
+				)
+			);
+		}
+	}
+
+	foreach ( array( 'both_qualities', 'video_only_qualities', 'audio_qualities' ) as $group ) {
+		if ( empty( $data[ $group ] ) || ! is_array( $data[ $group ] ) ) {
+			continue;
+		}
+		foreach ( $data[ $group ] as $i => $item ) {
+			$media_type = 'both';
+			if ( 'video_only_qualities' === $group ) {
+				$media_type = 'video_only';
+			} elseif ( 'audio_qualities' === $group ) {
+				$media_type = 'audio';
+			}
+			$sid = ! empty( $item['direct_url'] ) ? savestory_media_token_store( $item['direct_url'] ) : '';
+			$data[ $group ][ $i ]['download_url'] = savestory_build_ajax_url(
+				array(
+					'action'     => 'savestory_download',
+					'nonce'      => $nonce,
+					'url'        => $data['original_url'],
+					'quality'    => $item['raw_quality'] ?? 'hd',
+					'media_type' => $media_type,
+					'filename'   => sanitize_file_name( $data['shortcode'] ?? 'reel' ),
+					'mid'        => $sid,
+				)
+			);
+		}
+	}
+
+	return $data;
+}
+
+/**
+ * REST extract handler.
+ */
+function savestory_rest_extract_reel( WP_REST_Request $request ) {
+	try {
+		$params = $request->get_json_params();
+		if ( empty( $params ) ) {
+			$params = $request->get_body_params();
+		}
+		$url  = isset( $params['url'] ) ? sanitize_text_field( $params['url'] ) : sanitize_text_field( $request->get_param( 'url' ) );
+		$tool = isset( $params['tool'] ) ? sanitize_key( $params['tool'] ) : sanitize_key( $request->get_param( 'tool' ) );
+		return rest_ensure_response( savestory_extract_reel_info( $url, $tool ) );
+	} catch ( Throwable $e ) {
+		error_log( 'savestory extract: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine() );
+		return rest_ensure_response(
+			array(
+				'success'    => false,
+				'error_type' => 'SERVER_ERROR',
+				'error'      => 'Unable to process this Reel on the server (' . $e->getMessage() . '). Please try again.',
+			)
+		);
+	}
+}
+
+/**
+ * AJAX extract handler.
+ */
+function savestory_ajax_extract_reel() {
+	check_ajax_referer( 'savestory_reel', 'nonce' );
+	$url  = isset( $_POST['url'] ) ? wp_unslash( $_POST['url'] ) : '';
+	$tool = isset( $_POST['tool'] ) ? sanitize_key( wp_unslash( $_POST['tool'] ) ) : '';
+	try {
+		wp_send_json( savestory_extract_reel_info( $url, $tool ) );
+	} catch ( Throwable $e ) {
+		error_log( 'savestory extract ajax: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine() );
+		wp_send_json(
+			array(
+				'success'    => false,
+				'error_type' => 'SERVER_ERROR',
+				'error'      => 'A server error occurred while processing this link. Please try again.',
+			)
+		);
+	}
+}
+
+/**
+ * Download via yt-dlp (zip download_reel) or stream a direct source URL.
+ */
+function savestory_ajax_download_reel() {
+	if ( ! wp_verify_nonce( isset( $_GET['nonce'] ) ? sanitize_text_field( wp_unslash( $_GET['nonce'] ) ) : '', 'savestory_reel' ) ) {
+		status_header( 403 );
+		echo 'Invalid request.';
+		exit;
+	}
+
+	savestory_cleanup_temp();
+
+	$url        = isset( $_GET['url'] ) ? esc_url_raw( wp_unslash( $_GET['url'] ) ) : '';
+	$source     = isset( $_GET['source'] ) ? savestory_sanitize_media_url( wp_unslash( $_GET['source'] ) ) : '';
+	if ( ! $source && isset( $_GET['source_url'] ) ) {
+		$source = savestory_sanitize_media_url( wp_unslash( $_GET['source_url'] ) );
+	}
+	if ( ! $source && ! empty( $_GET['mid'] ) ) {
+		$source = savestory_media_token_get( sanitize_text_field( wp_unslash( $_GET['mid'] ) ) );
+	}
+	$quality    = isset( $_GET['quality'] ) ? sanitize_key( wp_unslash( $_GET['quality'] ) ) : 'hd';
+	$media_type = isset( $_GET['media_type'] ) ? sanitize_key( wp_unslash( $_GET['media_type'] ) ) : 'both';
+	$filename   = isset( $_GET['filename'] ) ? sanitize_file_name( wp_unslash( $_GET['filename'] ) ) : 'instagram_reel';
+
+	if ( ! in_array( $quality, array( 'hd', 'medium', 'standard', 'hq' ), true ) ) {
+		$quality = 'hd';
+	}
+	if ( ! in_array( $media_type, array( 'both', 'video_only', 'audio' ), true ) ) {
+		$media_type = 'both';
+	}
+
+	list( $normalized, $shortcode, $type ) = savestory_normalize_instagram_url( $url );
+	if ( ! $normalized || 'profile' === $type ) {
+		status_header( 400 );
+		echo 'Invalid Instagram URL.';
+		exit;
+	}
+
+	$ext          = 'audio' === $media_type ? 'mp3' : 'mp4';
+	$content_type = 'audio' === $media_type ? 'audio/mpeg' : 'video/mp4';
+	$safe_name    = ( $filename ? $filename : ( 'threads' === $type ? 'threads_media' : 'instagram_reel' ) ) . '_' . $media_type . '_' . $quality . '.' . $ext;
+
+	$file = '';
+	if ( 'threads' !== $type ) {
+		$file = savestory_download_with_ytdlp( $normalized, $quality, $media_type, $ext );
+	}
+	if ( $file && file_exists( $file ) && filesize( $file ) > 0 ) {
+		$actual_ext = strtolower( pathinfo( $file, PATHINFO_EXTENSION ) );
+		if ( $actual_ext ) {
+			if ( 'audio' === $media_type && in_array( $actual_ext, array( 'm4a', 'mp4', 'aac' ), true ) ) {
+				$content_type = 'audio/mp4';
+				$actual_ext   = 'm4a';
+			} elseif ( 'mp3' === $actual_ext ) {
+				$content_type = 'audio/mpeg';
+			} elseif ( 'webm' === $actual_ext ) {
+				$content_type = ( 'audio' === $media_type ) ? 'audio/webm' : 'video/webm';
+			} elseif ( 'mp4' === $actual_ext ) {
+				$content_type = 'video/mp4';
+			}
+			$safe_name = ( $filename ? $filename : 'instagram_reel' ) . '_' . $media_type . '_' . $quality . '.' . $actual_ext;
+		}
+		savestory_stream_local_file( $file, $safe_name, $content_type, true );
+		exit;
+	}
+
+	if ( $source && savestory_is_allowed_media_host( $source ) && 'audio' !== $media_type ) {
+		if ( 'video_only' === $media_type ) {
+			$muted = savestory_strip_audio_with_ffmpeg( $source );
+			if ( $muted ) {
+				savestory_stream_local_file( $muted, $safe_name, $content_type, true );
+				exit;
+			}
+		}
+		savestory_stream_remote_attachment( $source, $safe_name, $content_type );
+		exit;
+	}
+
+	if ( 'audio' === $media_type && $source && savestory_is_allowed_media_host( $source ) ) {
+		$audio = savestory_extract_audio_with_ffmpeg( $source, $quality );
+		if ( $audio ) {
+			savestory_stream_local_file( $audio, $safe_name, $content_type, true );
+			exit;
+		}
+	}
+
+	status_header( 502 );
+	echo 'Unable to prepare this download right now. Please try again.';
+	exit;
+}
+
+/**
+ * yt-dlp download matching extractor.py download_reel().
+ */
+function savestory_download_with_ytdlp( $url, $quality, $media_type, $ext ) {
+	$bin = savestory_ytdlp_bin();
+	if ( ! $bin ) {
+		return '';
+	}
+
+	$stamp  = time();
+	$out    = savestory_temp_dir() . '/reel_' . $stamp . '_' . $quality . '.' . $ext;
+	$ffmpeg = savestory_find_ffmpeg();
+
+	if ( 'audio' === $media_type ) {
+		$format = 'bestaudio/best';
+		$cmd    = escapeshellarg( $bin ) . ' --no-warnings --no-playlist --no-check-certificates -f ' . escapeshellarg( $format );
+		if ( $ffmpeg ) {
+			$cmd .= ' --ffmpeg-location ' . escapeshellarg( $ffmpeg );
+			$cmd .= ' -x --audio-format mp3 --audio-quality ' . ( 'hq' === $quality ? '0' : '5' );
+			$cmd .= ' -o ' . escapeshellarg( preg_replace( '/\.mp3$/', '', $out ) . '.%(ext)s' );
+		} else {
+			$cmd .= ' -o ' . escapeshellarg( $out );
+		}
+	} elseif ( 'video_only' === $media_type ) {
+		$format = 'bestvideo/best';
+		if ( 'standard' === $quality ) {
+			$format = 'worstvideo/worst/best';
+		} elseif ( 'medium' === $quality ) {
+			$format = 'bestvideo[height<=720]/best[height<=720]/best';
+		}
+		$cmd = escapeshellarg( $bin ) . ' --no-warnings --no-playlist --no-check-certificates -f ' . escapeshellarg( $format ) . ' -o ' . escapeshellarg( $out );
+		if ( $ffmpeg ) {
+			$cmd .= ' --ffmpeg-location ' . escapeshellarg( $ffmpeg ) . ' --postprocessor-args "ffmpeg:-an" --merge-output-format mp4';
+		}
+	} else {
+		$format = 'bestvideo+bestaudio/best';
+		if ( 'standard' === $quality ) {
+			$format = 'worstvideo+worstaudio/worst/best';
+		} elseif ( 'medium' === $quality ) {
+			$format = 'bestvideo[height<=720]+bestaudio/best[height<=720]/best';
+		}
+		$cmd = escapeshellarg( $bin ) . ' --no-warnings --no-playlist --no-check-certificates -f ' . escapeshellarg( $format ) . ' -o ' . escapeshellarg( $out );
+		if ( $ffmpeg ) {
+			$cmd .= ' --ffmpeg-location ' . escapeshellarg( $ffmpeg ) . ' --merge-output-format mp4';
+		}
+	}
+
+	$cmd .= savestory_instagram_ytdlp_proxy_arg();
+	$cmd .= ' ' . escapeshellarg( $url );
+	savestory_run_cmd( $cmd, 90 );
+
+	if ( file_exists( $out ) && filesize( $out ) > 0 ) {
+		return $out;
+	}
+
+	$base = preg_replace( '/\.(mp3|mp4)$/', '', $out );
+	foreach ( array( '.mp3', '.m4a', '.mp4', '.webm' ) as $try_ext ) {
+		if ( file_exists( $base . $try_ext ) && filesize( $base . $try_ext ) > 0 ) {
+			return $base . $try_ext;
+		}
+	}
+
+	return '';
+}
+
+/**
+ * Strip audio from a remote video with ffmpeg.
+ */
+function savestory_strip_audio_with_ffmpeg( $source_url ) {
+	$ffmpeg = savestory_find_ffmpeg();
+	if ( ! $ffmpeg ) {
+		return '';
+	}
+	$out = savestory_temp_dir() . '/mute_' . time() . '.mp4';
+	$cmd = escapeshellarg( $ffmpeg ) . ' -y -i ' . escapeshellarg( $source_url ) . ' -c copy -an ' . escapeshellarg( $out );
+	savestory_run_cmd( $cmd, 60 );
+	return ( file_exists( $out ) && filesize( $out ) > 0 ) ? $out : '';
+}
+
+/**
+ * Extract audio from a remote video with ffmpeg.
+ */
+function savestory_extract_audio_with_ffmpeg( $source_url, $quality ) {
+	$ffmpeg = savestory_find_ffmpeg();
+	if ( ! $ffmpeg ) {
+		return '';
+	}
+	$bitrate = 'hq' === $quality ? '320k' : '128k';
+	$out     = savestory_temp_dir() . '/audio_' . time() . '.mp3';
+	$cmd     = escapeshellarg( $ffmpeg ) . ' -y -i ' . escapeshellarg( $source_url ) . ' -vn -acodec libmp3lame -b:a ' . escapeshellarg( $bitrate ) . ' ' . escapeshellarg( $out );
+	savestory_run_cmd( $cmd, 60 );
+	return ( file_exists( $out ) && filesize( $out ) > 0 ) ? $out : '';
+}
+
+/**
+ * Stream a local file, then optionally delete it.
+ */
+function savestory_stream_local_file( $path, $filename, $content_type, $delete_after = false ) {
+	if ( headers_sent() ) {
+		return;
+	}
+	header( 'Content-Type: ' . $content_type );
+	header( 'Content-Length: ' . filesize( $path ) );
+	header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+	header( 'Cache-Control: no-cache' );
+	header( 'X-Content-Type-Options: nosniff' );
+	readfile( $path );
+	if ( $delete_after ) {
+		@unlink( $path );
+	}
+}
+
+/**
+ * Stream a remote media URL as an attachment (Node /api/proxy equivalent).
+ */
+function savestory_stream_remote_attachment( $url, $filename, $content_type ) {
+	savestory_stream_remote( $url, $filename, $content_type, true );
+}
+
+/**
+ * Proxy / stream remote media with Range + Instagram Referer.
+ */
+function savestory_ajax_proxy_media() {
+	$nonce = isset( $_GET['nonce'] ) ? sanitize_text_field( wp_unslash( $_GET['nonce'] ) ) : '';
+	if ( ! wp_verify_nonce( $nonce, 'savestory_reel' ) ) {
+		status_header( 403 );
+		echo 'Invalid request.';
+		exit;
+	}
+
+	$url = '';
+	if ( ! empty( $_GET['mid'] ) ) {
+		$url = savestory_media_token_get( sanitize_text_field( wp_unslash( $_GET['mid'] ) ) );
+	}
+	if ( ! $url && isset( $_GET['media'] ) ) {
+		$url = savestory_sanitize_media_url( wp_unslash( $_GET['media'] ) );
+	}
+	if ( ! $url && isset( $_GET['url'] ) ) {
+		$url = savestory_sanitize_media_url( wp_unslash( $_GET['url'] ) );
+	}
+	if ( ! $url || ! savestory_is_allowed_media_host( $url ) ) {
+		status_header( 400 );
+		echo 'Invalid media URL.';
+		exit;
+	}
+
+	$filename = isset( $_GET['filename'] ) ? sanitize_file_name( wp_unslash( $_GET['filename'] ) ) : '';
+	$as_attach = ! empty( $filename );
+	savestory_stream_remote( $url, $filename, '', $as_attach );
+	exit;
+}
+
+/**
+ * Follow redirects and pipe remote bytes to the browser.
+ */
+function savestory_stream_remote( $url, $filename = '', $fallback_type = '', $as_attachment = false, $max_redirects = 5 ) {
+	if ( ! function_exists( 'curl_init' ) ) {
+		savestory_stream_remote_wp( $url, $filename, $fallback_type, $as_attachment );
+		return;
+	}
+
+	$current = $url;
+	for ( $i = 0; $i <= $max_redirects; $i++ ) {
+		if ( ! savestory_is_allowed_media_host( $current ) ) {
+			status_header( 400 );
+			echo 'Blocked host.';
+			return;
+		}
+
+		$req_headers = array(
+			'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+			'Referer: https://www.threads.com/',
+			'Origin: https://www.threads.com',
+			'Accept: video/mp4,video/*,image/avif,image/webp,image/*,*/*;q=0.8',
+		);
+		if ( ! empty( $_SERVER['HTTP_RANGE'] ) ) {
+			$req_headers[] = 'Range: ' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_RANGE'] ) );
+		}
+
+		$ch     = curl_init( $current );
+		$status = 0;
+		$parsed = array();
+		$sent   = false;
+
+		curl_setopt_array(
+			$ch,
+			array(
+				CURLOPT_FOLLOWLOCATION => false,
+				CURLOPT_RETURNTRANSFER => false,
+				CURLOPT_HEADER         => false,
+				CURLOPT_TIMEOUT        => 90,
+				CURLOPT_HTTPHEADER     => $req_headers,
+				CURLOPT_SSL_VERIFYPEER => true,
+			)
+		);
+
+		curl_setopt(
+			$ch,
+			CURLOPT_HEADERFUNCTION,
+			function ( $ch, $header_line ) use ( &$status, &$parsed ) {
+				if ( preg_match( '#^HTTP/\S+\s+(\d+)#', $header_line, $m ) ) {
+					$status = (int) $m[1];
+				} elseif ( false !== strpos( $header_line, ':' ) ) {
+					list( $key, $value ) = explode( ':', $header_line, 2 );
+					$parsed[ strtolower( trim( $key ) ) ] = trim( $value );
+				}
+				return strlen( $header_line );
+			}
+		);
+
+		curl_setopt(
+			$ch,
+			CURLOPT_WRITEFUNCTION,
+			function ( $ch, $chunk ) use ( &$sent, &$status, &$parsed, $filename, $fallback_type, $as_attachment ) {
+				if ( $status >= 300 && $status < 400 ) {
+					return strlen( $chunk );
+				}
+				if ( ! $sent ) {
+					if ( $status < 200 || $status >= 400 ) {
+						return 0;
+					}
+					$ctype = $parsed['content-type'] ?? ( $fallback_type ? $fallback_type : 'application/octet-stream' );
+					if ( preg_match( '#text/html#i', $ctype ) ) {
+						return 0;
+					}
+					if ( $as_attachment && $filename && preg_match( '/\.mp4$/i', $filename ) && ! preg_match( '#video/|octet-stream#i', $ctype ) ) {
+						$ctype = $fallback_type ? $fallback_type : 'video/mp4';
+					}
+					status_header( $status ? $status : 200 );
+					header( 'Content-Type: ' . $ctype );
+					header( 'Access-Control-Allow-Origin: *' );
+					header( 'Cache-Control: ' . ( $as_attachment ? 'no-cache' : 'public, max-age=3600' ) );
+					if ( ! empty( $parsed['content-length'] ) ) {
+						header( 'Content-Length: ' . $parsed['content-length'] );
+					}
+					if ( ! empty( $parsed['accept-ranges'] ) ) {
+						header( 'Accept-Ranges: ' . $parsed['accept-ranges'] );
+					} else {
+						header( 'Accept-Ranges: bytes' );
+					}
+					if ( ! empty( $parsed['content-range'] ) ) {
+						header( 'Content-Range: ' . $parsed['content-range'] );
+					}
+					if ( $as_attachment && $filename ) {
+						header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+					}
+					$sent = true;
+				}
+				echo $chunk; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+				return strlen( $chunk );
+			}
+		);
+
+		$ok  = curl_exec( $ch );
+		$err = curl_error( $ch );
+		curl_close( $ch );
+
+		if ( $status >= 300 && $status < 400 && ! empty( $parsed['location'] ) ) {
+			$current = savestory_resolve_redirect( $current, $parsed['location'] );
+			continue;
+		}
+
+		if ( $ok && $sent ) {
+			return;
+		}
+
+		status_header( $status && $status >= 400 ? $status : 502 );
+		echo $err ? 'Error fetching media.' : 'Error fetching media.';
+		return;
+	}
+
+	status_header( 502 );
+	echo 'Too many redirects.';
+}
+
+/**
+ * Fallback remote stream when cURL is unavailable.
+ */
+function savestory_stream_remote_wp( $url, $filename, $fallback_type, $as_attachment ) {
+	$response = wp_remote_get(
+		$url,
+		array(
+			'timeout' => 60,
+			'headers' => array(
+				'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+				'Referer'    => 'https://www.instagram.com/',
+			),
+		)
+	);
+	if ( is_wp_error( $response ) ) {
+		status_header( 502 );
+		echo 'Error fetching media.';
+		return;
+	}
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	status_header( $code ? $code : 200 );
+	$ctype = wp_remote_retrieve_header( $response, 'content-type' );
+	header( 'Content-Type: ' . ( $ctype ? $ctype : ( $fallback_type ? $fallback_type : 'application/octet-stream' ) ) );
+	if ( $as_attachment && $filename ) {
+		header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+	}
+	echo wp_remote_retrieve_body( $response ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+}
+
+/**
+ * Parse raw HTTP response headers into a lowercase map.
+ */
+function savestory_parse_raw_headers( $raw ) {
+	$out = array();
+	foreach ( preg_split( '/\r\n|\n|\r/', $raw ) as $line ) {
+		if ( false === strpos( $line, ':' ) ) {
+			continue;
+		}
+		list( $key, $value ) = explode( ':', $line, 2 );
+		$out[ strtolower( trim( $key ) ) ] = trim( $value );
+	}
+	return $out;
+}
+
+/**
+ * Resolve a possibly-relative redirect Location.
+ */
+function savestory_resolve_redirect( $current, $location ) {
+	if ( preg_match( '#^https?://#i', $location ) ) {
+		return $location;
+	}
+	$parts = wp_parse_url( $current );
+	$base  = $parts['scheme'] . '://' . $parts['host'] . ( ! empty( $parts['port'] ) ? ':' . $parts['port'] : '' );
+	if ( 0 === strpos( $location, '/' ) ) {
+		return $base . $location;
+	}
+	return $base . '/' . ltrim( $location, '/' );
+}

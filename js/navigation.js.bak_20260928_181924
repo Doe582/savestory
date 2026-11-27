@@ -1,0 +1,206 @@
+/**
+ * File navigation.js.
+ *
+ * Handles toggling the navigation menu for small screens and enables click & hover
+ * navigation support for dropdown menus with active state management.
+ */
+( function() {
+	function getDirectLink( element ) {
+		if ( ! element ) {
+			return null;
+		}
+		try {
+			return element.querySelector( ':scope > a' );
+		} catch ( e ) {
+			for ( let i = 0; i < element.children.length; i++ ) {
+				if ( element.children[ i ].tagName === 'A' ) {
+					return element.children[ i ];
+				}
+			}
+			return element.querySelector( 'a' );
+		}
+	}
+
+	const siteNavigation = document.getElementById( 'site-navigation' );
+
+	// Return early if the navigation doesn't exist.
+	if ( ! siteNavigation ) {
+		return;
+	}
+
+	const button = siteNavigation.getElementsByTagName( 'button' )[ 0 ];
+	const menu = siteNavigation.getElementsByTagName( 'ul' )[ 0 ];
+
+	// Hide menu toggle button if menu is empty and return early.
+	if ( 'undefined' === typeof menu ) {
+		if ( button ) {
+			button.style.display = 'none';
+		}
+		return;
+	}
+
+	if ( ! menu.classList.contains( 'nav-menu' ) ) {
+		menu.classList.add( 'nav-menu' );
+	}
+
+	// Toggle mobile menu drawer
+	if ( button ) {
+		button.addEventListener( 'click', function() {
+			siteNavigation.classList.toggle( 'toggled' );
+
+			if ( button.getAttribute( 'aria-expanded' ) === 'true' ) {
+				button.setAttribute( 'aria-expanded', 'false' );
+			} else {
+				button.setAttribute( 'aria-expanded', 'true' );
+			}
+		} );
+	}
+
+	// Get all menu items with dropdown children
+	const itemsWithChildren = siteNavigation.querySelectorAll( '.menu-item-has-children, .page_item_has_children' );
+
+	function closeAllDropdowns( exceptItem ) {
+		itemsWithChildren.forEach( function( item ) {
+			if ( item !== exceptItem ) {
+				item.classList.remove( 'is-active', 'focus' );
+				const link = getDirectLink( item );
+				if ( link ) {
+					link.setAttribute( 'aria-expanded', 'false' );
+				}
+			}
+		} );
+	}
+
+	// Setup click toggle on menu items with children
+	itemsWithChildren.forEach( function( item ) {
+		const toggleLink = getDirectLink( item );
+		if ( ! toggleLink ) {
+			return;
+		}
+
+		toggleLink.setAttribute( 'aria-haspopup', 'true' );
+		toggleLink.setAttribute( 'aria-expanded', 'false' );
+
+		// Click to toggle active state on desktop and mobile
+		toggleLink.addEventListener( 'click', function( event ) {
+			event.preventDefault();
+			event.stopPropagation();
+
+			const isCurrentlyActive = item.classList.contains( 'is-active' );
+
+			// Close any other open dropdowns first
+			closeAllDropdowns( item );
+
+			// Toggle current item
+			if ( isCurrentlyActive ) {
+				item.classList.remove( 'is-active', 'focus' );
+				toggleLink.setAttribute( 'aria-expanded', 'false' );
+			} else {
+				item.classList.add( 'is-active', 'focus' );
+				toggleLink.setAttribute( 'aria-expanded', 'true' );
+			}
+		} );
+	} );
+
+	// Close dropdowns and mobile menu when clicking outside
+	document.addEventListener( 'click', function( event ) {
+		if ( ! siteNavigation.contains( event.target ) ) {
+			siteNavigation.classList.remove( 'toggled' );
+			if ( button ) {
+				button.setAttribute( 'aria-expanded', 'false' );
+			}
+			closeAllDropdowns( null );
+		}
+	} );
+
+	// Close dropdowns on Escape key press
+	document.addEventListener( 'keydown', function( event ) {
+		if ( event.key === 'Escape' || event.keyCode === 27 ) {
+			closeAllDropdowns( null );
+		}
+	} );
+
+	// Submenu links: clicking a dropdown item closes the dropdown menu
+	const subMenuLinks = siteNavigation.querySelectorAll( 'ul.sub-menu a, ul ul a' );
+	subMenuLinks.forEach( function( subLink ) {
+		subLink.addEventListener( 'click', function() {
+			closeAllDropdowns( null );
+		} );
+	} );
+
+	// Accessible tab focus for all links
+	const allLinks = menu.getElementsByTagName( 'a' );
+	for ( const link of allLinks ) {
+		link.addEventListener( 'focus', function() {
+			let el = this.parentElement;
+			while ( el && el !== menu ) {
+				if ( el.tagName === 'LI' && el.classList.contains( 'menu-item-has-children' ) ) {
+					el.classList.add( 'focus' );
+				}
+				el = el.parentElement;
+			}
+		} );
+
+		link.addEventListener( 'blur', function() {
+			let el = this.parentElement;
+			while ( el && el !== menu ) {
+				if ( el.tagName === 'LI' && el.classList.contains( 'menu-item-has-children' ) && ! el.classList.contains( 'is-active' ) ) {
+					el.classList.remove( 'focus' );
+				}
+				el = el.parentElement;
+			}
+		} );
+	}
+
+}() );
+
+// Sticky header compact state — CSS handles the smooth shrink.
+( function() {
+	function scrollYPos() {
+		return window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+	}
+
+	var isCurrentlyCompact = document.documentElement.classList.contains( 'header-is-scrolled' );
+
+	function setCompact( isCompact ) {
+		if ( isCurrentlyCompact === isCompact ) {
+			return;
+		}
+		isCurrentlyCompact = isCompact;
+		var header = document.querySelector( '.site-header' );
+		document.documentElement.classList.toggle( 'header-is-scrolled', isCompact );
+		if ( header ) {
+			header.classList.toggle( 'is-scrolled', isCompact );
+		}
+	}
+
+	function syncHeader() {
+		var y = scrollYPos();
+		if ( y > 50 ) {
+			setCompact( true );
+		} else if ( y < 15 ) {
+			setCompact( false );
+		}
+	}
+
+	var ticking = false;
+	function onScroll() {
+		if ( ticking ) {
+			return;
+		}
+		ticking = true;
+		window.requestAnimationFrame( function() {
+			ticking = false;
+			syncHeader();
+		} );
+	}
+
+	syncHeader();
+	window.addEventListener( 'scroll', onScroll, { passive: true } );
+	window.addEventListener( 'pageshow', syncHeader );
+	if ( document.readyState === 'loading' ) {
+		document.addEventListener( 'DOMContentLoaded', syncHeader );
+	}
+}() );
+
+

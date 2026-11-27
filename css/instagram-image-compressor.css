@@ -1,0 +1,387 @@
+/* Instagram Image Compressor — page-scoped, loads after style.css */
+.ig-compressor-page .ig-comp-shell {
+	display: grid !important;
+	grid-template-columns: 1fr !important;
+	gap: 0 !important;
+	padding: 28px 32px !important;
+	background: #ffffff;
+	border: 1px solid #e8eef6;
+	border-radius: 28px;
+	box-shadow: 0 24px 60px rgba(37, 99, 235, 0.08);
+}
+
+.ig-compressor-page .ig-comp-drop {
+	cursor: pointer;
+	min-height: 360px;
+}
+
+.ig-compressor-page .ig-comp-error {
+	margin: 16px 0 0;
+	color: #be123c;
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.ig-compressor-page .ig-comp-editor {
+	display: grid !important;
+	grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.88fr) !important;
+	gap: 36px 40px !important;
+	align-items: start;
+	width: 100%;
+}
+
+.ig-compressor-page .is-hidden,
+.ig-compressor-page [hidden],
+.ig-compressor-page .ig-comp-editor.is-hidden,
+.ig-compressor-page .ig-comp-drop.is-hidden {
+	display: none !important;
+}
+
+.ig-compressor-page .ig-comp-preview-col,
+.ig-compressor-page .ig-comp-settings {
+	min-width: 0;
+}
+
+.ig-compressor-page .ig-comp-preview-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 14px;
+}
+
+.ig-compressor-page .ig-comp-preview-head .ig-fake-label {
+	margin: 0;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-change {
+	display: inline-flex !important;
+	align-items: center;
+	justify-content: center;
+	min-height: 36px;
+	padding: 0 16px !important;
+	border: 1px solid #e2e8f0 !important;
+	border-radius: 999px !important;
+	background: #ffffff !important;
+	font-family: 'Public Sans', sans-serif;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.08em;
+	text-transform: uppercase !important;
+	color: #475569 !important;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-change:hover {
+	border-color: #cbd5e1 !important;
+	background: #f8fafc !important;
+	color: #0f172a !important;
+}
+
+.ig-compressor-page .ig-compressor-preview-box {
+	background: #ffffff;
+	border: 1px solid #e8eef6;
+	border-radius: 20px;
+	padding: 14px;
+	overflow: hidden;
+}
+
+.ig-compressor-page .ig-compressor-stat-bar {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	padding: 12px 16px;
+	background: #ffffff;
+	border: 1px solid #eef2f7;
+	border-radius: 14px;
+	margin-bottom: 14px;
+}
+
+.ig-compressor-page .ig-compressor-stat {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.ig-compressor-page .ig-compressor-stat .ig-stat-lbl {
+	font-family: 'Public Sans', sans-serif;
+	font-size: 10px;
+	text-transform: uppercase;
+	color: #94a3b8;
+	font-weight: 700;
+	letter-spacing: 0.08em;
+}
+
+.ig-compressor-page .ig-compressor-stat strong {
+	font-family: 'Manrope', sans-serif;
+	font-size: 16px;
+	font-weight: 800;
+	color: #0f172a;
+}
+
+.ig-compressor-page .ig-compressor-stat.is-highlight {
+	margin-right: auto;
+}
+
+.ig-compressor-page .ig-compressor-stat.is-highlight strong {
+	color: #2563eb;
+}
+
+.ig-compressor-page .ig-compressor-arrow {
+	display: flex;
+	flex-shrink: 0;
+	color: #cbd5e1;
+}
+
+.ig-compressor-page .ig-compressor-arrow svg {
+	width: 18px !important;
+	height: 18px !important;
+	max-width: 18px;
+	display: block;
+}
+
+.ig-compressor-page .ig-compressor-savings {
+	margin-left: auto;
+	background: #dcfce7;
+	color: #15803d;
+	font-family: 'Public Sans', sans-serif;
+	font-weight: 800;
+	font-size: 12px;
+	padding: 5px 10px;
+	border-radius: 99px;
+	white-space: nowrap;
+}
+
+.ig-compressor-page .ig-compressor-savings.is-worse {
+	background: #fee2e2;
+	color: #b91c1c;
+}
+
+.ig-compressor-page .ig-compressor-stage {
+	position: relative;
+	width: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	min-height: 280px;
+	max-height: 440px;
+	background: #0f172a;
+	border-radius: 14px;
+	overflow: hidden;
+}
+
+.ig-compressor-page .ig-compressor-img {
+	max-width: 100%;
+	max-height: 440px;
+	object-fit: contain;
+	display: block;
+}
+
+.ig-compressor-page .ig-comp-busy {
+	position: absolute;
+	right: 12px;
+	bottom: 12px;
+	padding: 6px 10px;
+	border-radius: 999px;
+	background: rgba(15, 23, 42, 0.72);
+	color: #fff;
+	font-size: 11px;
+	font-weight: 700;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-download {
+	display: flex !important;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+	width: 100%;
+	min-height: 54px;
+	margin-top: 16px;
+	padding: 14px 18px !important;
+	border: 0 !important;
+	border-radius: 16px !important;
+	background: linear-gradient(90deg, #06b6d4 0%, #2563eb 100%) !important;
+	color: #ffffff !important;
+	font-family: 'Manrope', sans-serif;
+	font-size: 13px;
+	font-weight: 800;
+	letter-spacing: 0.1em;
+	text-transform: uppercase !important;
+	box-shadow: 0 12px 28px rgba(37, 99, 235, 0.28);
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-download svg {
+	width: 18px !important;
+	height: 18px !important;
+	max-width: 18px !important;
+	max-height: 18px !important;
+	flex-shrink: 0;
+	display: block;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-download:hover,
+.ig-compressor-page .ig-fake-shell button.ig-comp-download:focus {
+	color: #ffffff !important;
+	filter: brightness(1.06);
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-comp-download:disabled {
+	opacity: 0.65;
+	cursor: wait;
+	filter: none;
+}
+
+.ig-compressor-page .ig-comp-card {
+	padding: 22px 20px 18px;
+}
+
+.ig-compressor-page .ig-comp-range {
+	-webkit-appearance: none;
+	appearance: none;
+	width: 100%;
+	height: 8px;
+	margin: 6px 0 4px;
+	border: 0;
+	border-radius: 99px;
+	background: #e2e8f0;
+	cursor: pointer;
+}
+
+.ig-compressor-page .ig-comp-range::-webkit-slider-runnable-track {
+	height: 8px;
+	border-radius: 99px;
+	background: #e2e8f0;
+}
+
+.ig-compressor-page .ig-comp-range::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	appearance: none;
+	width: 18px;
+	height: 18px;
+	margin-top: -5px;
+	border: 2px solid #ffffff;
+	border-radius: 50%;
+	background: linear-gradient(135deg, #06b6d4, #2563eb);
+	box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+}
+
+.ig-compressor-page .ig-comp-range::-moz-range-track {
+	height: 8px;
+	border: 0;
+	border-radius: 99px;
+	background: #e2e8f0;
+}
+
+.ig-compressor-page .ig-comp-range::-moz-range-thumb {
+	width: 18px;
+	height: 18px;
+	border: 2px solid #ffffff;
+	border-radius: 50%;
+	background: linear-gradient(135deg, #06b6d4, #2563eb);
+}
+
+.ig-compressor-page .ig-compressor-presets {
+	display: flex;
+	gap: 8px;
+	margin: 12px 0 4px;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-preset-pill {
+	flex: 1;
+	padding: 8px 8px !important;
+	background: #ffffff !important;
+	border: 1.5px solid #e2e8f0 !important;
+	border-radius: 999px !important;
+	font-family: 'Public Sans', sans-serif;
+	font-size: 11px;
+	font-weight: 700;
+	color: #64748b !important;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-preset-pill:hover {
+	border-color: #bae6fd !important;
+	background: #f8fafc !important;
+	color: #334155 !important;
+}
+
+.ig-compressor-page .ig-fake-shell button.ig-preset-pill.is-active {
+	border-color: #67e8f9 !important;
+	background: #ecfeff !important;
+	color: #0e7490 !important;
+}
+
+.ig-compressor-page .ig-comp-rule {
+	display: block;
+	width: 100%;
+	height: 1px;
+	margin: 18px 0;
+	border: 0;
+	background: #eef2f7;
+}
+
+.ig-compressor-page .ig-comp-tiles {
+	display: grid !important;
+	grid-template-columns: 1fr 1fr !important;
+	gap: 10px;
+	margin: 10px 0 4px;
+}
+
+.ig-compressor-page .ig-fake-shell .ig-comp-tiles button {
+	display: flex !important;
+	align-items: center;
+	justify-content: center;
+	min-height: 92px;
+	padding: 16px 10px !important;
+	border: 2px solid #e2e8f0 !important;
+	border-radius: 16px !important;
+	background: #ffffff !important;
+	font-family: 'Public Sans', sans-serif;
+	font-size: 14px;
+	font-weight: 700;
+	line-height: 1.25;
+	text-align: center;
+	color: #64748b !important;
+}
+
+.ig-compressor-page .ig-fake-shell .ig-comp-tiles button:hover {
+	border-color: #bae6fd !important;
+	color: #334155 !important;
+}
+
+.ig-compressor-page .ig-fake-shell .ig-comp-tiles button.is-on {
+	border-color: #67e8f9 !important;
+	background: #ecfeff !important;
+	color: #0e7490 !important;
+}
+
+.ig-compressor-page .ig-mk-hint {
+	margin-top: 18px;
+}
+
+@media screen and (max-width: 960px) {
+	.ig-compressor-page .ig-comp-editor {
+		grid-template-columns: 1fr !important;
+		gap: 28px !important;
+	}
+
+	.ig-compressor-page .ig-comp-editor.is-hidden {
+		display: none !important;
+	}
+
+	.ig-compressor-page .ig-comp-shell {
+		padding: 18px 14px !important;
+	}
+}
+
+@media screen and (max-width: 560px) {
+	.ig-compressor-page .ig-compressor-presets {
+		flex-direction: column;
+	}
+
+	.ig-compressor-page .ig-compressor-stat-bar {
+		flex-wrap: wrap;
+	}
+
+	.ig-compressor-page .ig-compressor-stat.is-highlight {
+		margin-right: 0;
+	}
+}
